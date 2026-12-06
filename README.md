@@ -16,7 +16,8 @@ Options: `--port 4317` and `--project aw-cadence` (part of the folder name under
 
 ## What it shows
 
-- **Timeline**: each session, with its subagents nested under the agent that started them. Bars are coloured by model.
+- **Timeline**: grouped by ticket (default) or by session, with subagents nested under the agent that started them. Bars are coloured by model. Click the arrow on a group to collapse it; "Hide finished" hides done agents and "Hide closed" hides archived sessions.
+- **Ticket grouping**: each subagent's ticket comes from `state.json`, then its ledger row, then a ticket named in its task, then its parent's ticket. Planning agents, Jira sync agents and anything else get their own groups.
 - **Status** of each session and subagent, read from the last line of its transcript:
 
   | Status | Meaning |

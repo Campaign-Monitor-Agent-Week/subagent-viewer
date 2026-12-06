@@ -37,6 +37,8 @@
   svg .sel rect.bg { fill: #eef2ff; }
   @keyframes pulse { 50% { opacity: .45; } }
   svg .running { animation: pulse 1.4s ease-in-out infinite; }
+  svg .caret { cursor: pointer; fill: var(--muted); font-size: 15px; }
+  svg .caret:hover { fill: var(--ink); }
   #detail { padding: 14px; font-size: 13px; }
   #detail dl { display: grid; grid-template-columns: 96px 1fr; gap: 6px 10px; margin: 0; }
   #detail dt { color: var(--muted); }
@@ -70,6 +72,10 @@
 <header>
   <h1>Subagent viewer</h1>
   <label>Project <select id="project" aria-label="Project"></select></label>
+  <div role="group" aria-label="Group by" id="groupBy">
+    <button data-g="ticket" aria-pressed="true">By ticket</button>
+    <button data-g="session" aria-pressed="false">By session</button>
+  </div>
   <div role="group" aria-label="Time range" id="ranges">
     <button data-r="all" aria-pressed="true">All</button>
     <button data-r="86400">24 h</button>
@@ -78,6 +84,7 @@
   </div>
   <label><input type="checkbox" id="showDecisions" checked> Decision log</label>
   <label><input type="checkbox" id="hideClosed" checked> Hide closed</label>
+  <label><input type="checkbox" id="hideFinished"> Hide finished</label>
   <div class="spacer"></div>
   <button id="pause" aria-pressed="false">Pause</button>
   <span class="live"><span class="dot" id="dot"></span><span id="updated">connecting…</span></span>
@@ -106,7 +113,12 @@
 <script>
 const POLL_MS = 3000;
 const ROW_H = 26, LABEL_W = 330, TOP = 46;
-let state = { project: null, range: "all", paused: false, selected: null, data: null, lastOk: 0 };
+let state = { project: null, range: "all", paused: false, selected: null, data: null, lastOk: 0,
+  groupBy: localStorage.getItem("sv.groupBy") || "ticket",
+  collapsed: new Set(JSON.parse(localStorage.getItem("sv.collapsed") || "[]")) };
+const saveCollapsed = () => localStorage.setItem("sv.collapsed", JSON.stringify([...state.collapsed]));
+const URGENCY = ["waiting_you", "waiting", "stopped", "running", "in_tool", "waiting_subagent", "turn_ended", "done", "closed"];
+const GROUP_NAMES = { PLAN: "Planning", SYNC: "Jira sync", NONE: "Other subagents", SESSIONS: "Sessions" };
 const $ = (id) => document.getElementById(id);
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -153,17 +165,64 @@ async function tick() {
   }
 }
 
+function ticketInfo(d, key) {
+  for (const e of d.epics || []) { const t = e.tickets.find((x) => x.key === key); if (t) return t; }
+  return null;
+}
+
+function groupItem(d, key, members) {
+  const t = ticketInfo(d, key);
+  const starts = members.map((m) => m.start).filter(Boolean), ends = members.map((m) => m.end).filter(Boolean);
+  const status = URGENCY.find((u) => members.some((m) => m.status === u)) || "done";
+  const tokens = members.reduce((n, m) => n + (m.ledger ? m.ledger.tokens : m.tokens.total), 0);
+  const title = t ? `${t.key} ${t.id} · ${t.summary.replace(/^\S+:\s*/, "")}` : (GROUP_NAMES[key] || key);
+  return { id: key, title, start: starts.length ? Math.min(...starts) : null, end: ends.length ? Math.max(...ends) : null,
+    tokens: { total: tokens, input: 0, cache_read: 0, output: 0 }, status, since: null, members, ticket: t,
+    reason: `${members.length} agent(s). Shows the most urgent status among them.` };
+}
+
 function buildRows(d) {
   const kids = {};
   for (const a of d.agents) (kids[a.parent] ||= []).push(a);
   const rows = [];
-  const walk = (id, depth) => { for (const a of kids[id] || []) { rows.push({ kind: "agent", depth, item: a }); walk(a.id, depth + 1); } };
-  const hide = $("hideClosed").checked;
+  const hideFinished = $("hideFinished").checked;
   const live = (a) => a.status !== "done" && a.status !== "turn_ended";
   const hasLiveDescendant = (id) => (kids[id] || []).some((a) => live(a) || hasLiveDescendant(a.id));
-  for (const s of d.sessions) {
-    if (hide && s.status === "closed" && !hasLiveDescendant(s.id)) continue;
-    rows.push({ kind: "session", depth: 0, item: s }); walk(s.id, 1);
+  const keep = (a) => !hideFinished || live(a) || hasLiveDescendant(a.id);
+  const header = (kind, item) => { rows.push({ kind, depth: 0, item, header: true }); return !state.collapsed.has(kind + ":" + item.id); };
+  const hideClosed = $("hideClosed").checked;
+  const sessionsShown = d.sessions.filter((s) => !(hideClosed && s.status === "closed" && !hasLiveDescendant(s.id)));
+
+  if (state.groupBy === "session") {
+    const walk = (id, depth) => { for (const a of kids[id] || []) { if (!keep(a)) continue; rows.push({ kind: "agent", depth, item: a }); walk(a.id, depth + 1); } };
+    for (const s of sessionsShown) if (header("session", s)) walk(s.id, 1);
+    return rows;
+  }
+
+  const groupOf = (a) => (a.group && a.group.key) || "NONE";
+  const groups = new Map();
+  for (const a of [...d.agents].sort((x, y) => (x.start || 0) - (y.start || 0))) {
+    if (!groups.has(groupOf(a))) groups.set(groupOf(a), []);
+    groups.get(groupOf(a)).push(a);
+  }
+  const byId = Object.fromEntries(d.agents.map((a) => [a.id, a]));
+  for (const [key, members] of groups) {
+    const shown = members.filter(keep);
+    if (!shown.length) continue;
+    const g = groupItem(d, key, members);
+    if (!header("group", g)) continue;
+    const inGroup = new Set(shown.map((a) => a.id));
+    const walk = (a, depth) => {
+      rows.push({ kind: "agent", depth, item: a });
+      for (const c of kids[a.id] || []) if (inGroup.has(c.id)) walk(c, depth + 1);
+    };
+    for (const a of shown) if (!inGroup.has(a.parent) || groupOf(byId[a.parent] || {}) !== key) walk(a, 1);
+  }
+  if (sessionsShown.length) {
+    const g = groupItem(d, "SESSIONS", sessionsShown);
+    g.title = `Sessions (${sessionsShown.length})`;
+    g.reason = "The main threads. Their subagents are grouped by ticket above.";
+    if (header("group", g)) for (const s of sessionsShown) rows.push({ kind: "session", depth: 1, item: s });
   }
   return rows;
 }
@@ -223,19 +282,20 @@ function render() {
   rows.forEach((r, i) => {
     const y = TOP + i * ROW_H, it = r.item, key = r.kind + ":" + it.id;
     const sel = state.selected === key ? " sel" : "";
-    const label = r.kind === "session" ? it.title : it.description;
+    const label = r.kind === "agent" ? (state.groupBy === "ticket" && it.group && it.group.role ? `${it.group.role} · ${it.description}` : it.description) : it.title;
     const end = isActive(it.status) || (STATUS[it.status] || {}).attention ? now : (it.end || now);
     svg += `<g class="row bar${sel}" data-key="${esc(key)}">`;
-    svg += `<rect class="bg" x="0" y="${y}" width="100%" height="${ROW_H}" fill="${r.kind === "session" ? "#fafafb" : "transparent"}"/>`;
+    svg += `<rect class="bg" x="0" y="${y}" width="100%" height="${ROW_H}" fill="${r.header ? "#f3f4f7" : r.kind === "session" ? "#fafafb" : "transparent"}"/>`;
+    if (r.header) svg += `<text class="caret" data-toggle="${esc(key)}" x="${LABEL_W - 16}" y="${y + 17}">${state.collapsed.has(key) ? "▸" : "▾"}<title>${state.collapsed.has(key) ? "Expand" : "Collapse"}</title></text>`;
     svg += `<circle cx="${10 + r.depth * 16}" cy="${y + ROW_H / 2}" r="4" fill="${statusColour(it.status)}"><title>${esc(statusLabel(it.status) + ": " + (it.reason || ""))}</title></circle>`;
     const maxChars = Math.floor((LABEL_W - 30 - r.depth * 16) / 6.6);
-    svg += `<text x="${20 + r.depth * 16}" y="${y + 17}" ${r.kind === "session" ? 'font-weight="600"' : ""}>${esc(label.length > maxChars ? label.slice(0, maxChars - 1) + "…" : label)}<title>${esc(label)}</title></text>`;
+    svg += `<text x="${20 + r.depth * 16}" y="${y + 17}" ${r.header ? 'font-weight="600"' : ""}>${esc(label.length > maxChars ? label.slice(0, maxChars - 1) + "…" : label)}<title>${esc(label)}</title></text>`;
     if (it.start && end >= t0) {
       const bx = x(it.start), bw = Math.max(3, x(end) - bx);
-      const fill = r.kind === "session" ? "#c7c7d1" : colour(it.model);
+      const fill = r.kind === "agent" ? colour(it.model) : r.kind === "group" ? "#a5a8b8" : "#c7c7d1";
       svg += `<rect class="${isActive(it.status) ? "running" : ""}" x="${bx}" y="${y + 6}" width="${bw}" height="${ROW_H - 12}" rx="3" fill="${fill}"/>`;
       if (!["done", "turn_ended", "closed"].includes(it.status)) svg += `<rect x="${bx + bw - 3}" y="${y + 4}" width="3" height="${ROW_H - 8}" fill="${statusColour(it.status)}"/>`;
-      const tk = it.ticket ? `${it.ticket.ticket} ${it.ticket.role} · ` : it.ledger ? `${it.ledger.ticket} ${it.ledger.role} · ` : "";
+      const tk = r.kind !== "agent" || state.groupBy === "ticket" ? "" : it.ticket ? `${it.ticket.ticket} ${it.ticket.role} · ` : it.ledger ? `${it.ledger.ticket} ${it.ledger.role} · ` : "";
       const lab = `${tk}${fmtDur(end - it.start)} · ${fmtTok(it.ledger ? it.ledger.tokens : it.tokens.total)}${it.ledger ? " (ledger)" : ""}`;
       const lx = bx + bw + 6;
       if (lx + 90 < LABEL_W + chartW + 20) {
@@ -313,6 +373,10 @@ $("epics").addEventListener("click", (ev) => {
 function find(key) {
   const d = state.data; if (!d || !key) return null;
   const [kind, id] = key.split(":");
+  if (kind === "group") {
+    const members = id === "SESSIONS" ? d.sessions : d.agents.filter((a) => ((a.group && a.group.key) || "NONE") === id);
+    return members.length ? { kind, item: groupItem(d, id, members) } : null;
+  }
   const item = (kind === "session" ? d.sessions : d.agents).find((x) => x.id === id);
   return item ? { kind, item } : null;
 }
@@ -321,6 +385,22 @@ function renderDetail() {
   const f = find(state.selected);
   if (!f) return;
   const it = f.item, d = state.data;
+  if (f.kind === "group") {
+    const t = it.ticket;
+    const counts = {};
+    for (const m of it.members) counts[m.status] = (counts[m.status] || 0) + 1;
+    const rowsG = [
+      ["Group", esc(it.title)],
+      ...(t ? [["Ticket status", esc(t.status || "–")], ["Branch", t.branch ? `<code>${esc(t.branch)}</code>` : "–"],
+        ["Pull request", t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener">${esc(t.pr_url)}</a>` : "–"],
+        ["Review rounds", esc(t.review_rounds ?? "–")]] : []),
+      ["Agents", it.members.length], ["Statuses", Object.entries(counts).map(([k, v]) => `<span class="sw" style="background:${statusColour(k)}"></span>${v} ${esc(statusLabel(k))}`).join("<br>")],
+      ["Tokens", `${fmtTok(it.tokens.total)} <span style="color:var(--muted)">(ledger where logged, otherwise transcript)</span>`],
+      ["Started", fmtDate(it.start)], ["Last activity", fmtDate(it.end)],
+    ];
+    $("detail").innerHTML = `<dl>${rowsG.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>`;
+    return;
+  }
   const end = ["done", "turn_ended", "closed"].includes(it.status) ? it.end : d.now;
   const pill = `<span class="pill" style="background:${statusColour(it.status)};color:${it.status === "turn_ended" || it.status === "closed" ? "var(--ink)" : "#fff"}">${esc(statusLabel(it.status))}</span>` +
     (it.since ? ` <span style="color:var(--muted)">for ${fmtDur(d.now - it.since)}</span>` : "") +
@@ -352,6 +432,12 @@ function renderDetail() {
 }
 
 $("chart").addEventListener("click", (e) => {
+  const tg = e.target.closest("[data-toggle]");
+  if (tg) {
+    const k = tg.dataset.toggle;
+    state.collapsed.has(k) ? state.collapsed.delete(k) : state.collapsed.add(k);
+    saveCollapsed(); render(); return;
+  }
   const g = e.target.closest("[data-key]");
   if (g) { state.selected = g.dataset.key; render(); }
 });
@@ -367,6 +453,14 @@ $("ranges").addEventListener("click", (e) => {
 });
 $("showDecisions").addEventListener("change", render);
 $("hideClosed").addEventListener("change", render);
+$("hideFinished").addEventListener("change", render);
+$("groupBy").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.groupBy = b.dataset.g; localStorage.setItem("sv.groupBy", state.groupBy);
+  for (const x of $("groupBy").children) x.setAttribute("aria-pressed", x === b);
+  render();
+});
+for (const x of $("groupBy").children) x.setAttribute("aria-pressed", x.dataset.g === state.groupBy);
 $("pause").addEventListener("click", (e) => {
   state.paused = !state.paused; e.target.setAttribute("aria-pressed", state.paused);
   e.target.textContent = state.paused ? "Resume" : "Pause";

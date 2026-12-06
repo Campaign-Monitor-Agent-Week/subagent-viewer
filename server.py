@@ -351,6 +351,53 @@ def family(model):
     return next((f for f in ("opus", "sonnet", "haiku", "fable") if f in m), m)
 
 
+def assign_groups(agents, tickets):
+    """Give every subagent the ticket it works for, so the page can group by ticket.
+
+    Sources, strongest first: state.json's agent list, the matched ledger row, the ticket named
+    in its task description, then its parent's ticket (a click tester started by a coder works
+    for the coder's ticket). A description that names several tickets stays ungrouped.
+    """
+    import re
+    by_key = {t["key"]: t for t in tickets if t.get("key")}
+    by_id = {t["id"]: t for t in tickets if t.get("id")}
+    ids = sorted(by_id, key=len, reverse=True)
+    id_re = re.compile(r"\b(" + "|".join(re.escape(i) for i in ids) + r")\b") if ids else None
+
+    def from_text(text):
+        found = {k for k in re.findall(r"\bAW-\d+\b", text or "") if k in by_key}
+        if id_re:
+            found |= {by_id[i]["key"] for i in id_re.findall(text or "")}
+        return found.pop() if len(found) == 1 else None
+
+    agent_by_id = {a["id"]: a for a in agents}
+
+    def resolve(a, seen=()):
+        if a["ticket"]:
+            return a["ticket"]["ticket"], a["ticket"]["role"]
+        if a["ledger"]:
+            return a["ledger"]["ticket"], a["ledger"]["role"]
+        key = from_text(a["description"])
+        if key:
+            return key, None
+        parent = agent_by_id.get(a["parent"])
+        if parent and parent["id"] not in seen:
+            key, _ = resolve(parent, seen + (a["id"],))
+            return key, None
+        return None, None
+
+    roles = {"coder": "coder", "approver": "approver", "reviewer": "reviewer", "fixer": "fixer",
+             "click-test": "click test", "jira": "jira"}
+    for a in agents:
+        desc = (a["description"] or "").lower()
+        if desc.startswith("jira sync"):
+            key, role = "SYNC", "jira"
+        else:
+            key, role = resolve(a)
+        role = role or roles.get(desc.split(" ")[0] if desc else "")
+        a["group"] = {"key": key, "role": role} if key else None
+
+
 def attach_epic(epic, agents):
     """Join ledger rows to subagents.
 
@@ -396,6 +443,7 @@ def attach_epic(epic, agents):
             taken.add(best["id"])
             best["ledger"] = row
         rows.append(row)
+    assign_groups(agents, tickets)
     orchestrators = {a["session"] for a in agents if a["ticket"] or a["ledger"]}
     for a in agents:
         a["unlogged"] = (a["status"] == "done" and a["ledger"] is None
