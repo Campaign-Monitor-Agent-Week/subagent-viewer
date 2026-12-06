@@ -2,15 +2,23 @@
 
 A live page that shows every Claude Code session on this Mac and the subagents each one started: what they work on, which model they use, what they cost, and whether they are working, waiting for you or stopped. It was built during Agent Week 2026 to watch the `/epic-delivery` orchestrator build Cadence (epic AW-17).
 
+Repository: https://git.campmon.com/AgentWeek2026/subagent-viewer (internal).
+
 ## Run it
 
-1. Start the server:
+1. Get the code, if you do not have it yet:
+
+   ```bash
+   git clone https://git.campmon.com/AgentWeek2026/subagent-viewer.git ~/.claude/tools/subagent-viewer
+   ```
+
+2. Start the server:
 
    ```bash
    python3 ~/.claude/tools/subagent-viewer/server.py
    ```
 
-2. Open http://127.0.0.1:4317.
+3. Open http://127.0.0.1:4317.
 
 Options: `--port 4317` and `--project aw-cadence` (part of the folder name under `~/.claude/projects` to open first). It needs Python 3.9 or later and nothing else. It listens on 127.0.0.1 only.
 
