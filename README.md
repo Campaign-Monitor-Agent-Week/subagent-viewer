@@ -1,0 +1,52 @@
+# Subagent viewer
+
+A live page that shows every Claude Code session on this Mac and the subagents each one started: what they work on, which model they use, what they cost, and whether they are working, waiting for you or stopped. It was built during Agent Week 2026 to watch the `/epic-delivery` orchestrator build Cadence (epic AW-17).
+
+## Run it
+
+1. Start the server:
+
+   ```bash
+   python3 ~/.claude/tools/subagent-viewer/server.py
+   ```
+
+2. Open http://127.0.0.1:4317.
+
+Options: `--port 4317` and `--project aw-cadence` (part of the folder name under `~/.claude/projects` to open first). It needs Python 3.9 or later and nothing else. It listens on 127.0.0.1 only.
+
+## What it shows
+
+- **Timeline**: each session, with its subagents nested under the agent that started them. Bars are coloured by model.
+- **Status** of each session and subagent, read from the last line of its transcript:
+
+  | Status | Meaning |
+  |---|---|
+  | running | The model is replying. |
+  | in tool | A tool call is open and still inside its expected time. |
+  | waiting on subagent | Waiting for a subagent it started. |
+  | waiting for you | Asked you a question and is waiting for the answer. |
+  | waiting | A tool call is open past its expected time: probably a permission prompt or a stuck command. |
+  | stopped | Not finished and nothing written for 10 minutes, or interrupted. |
+  | turn ended | Ended its turn. A session here is waiting for your next message. |
+  | done | The subagent finished. |
+  | closed | The session is archived in the Claude app. Hidden by default. |
+
+- **Details** for the selected row: model, effort, tokens, duration, last tool call and the start of its brief.
+- **Decision log** events from `evidence/decision-log.jsonl` in the project, when it exists.
+- **epic-delivery ledger**: for an epic whose `state.json` names this project, its ticket statuses and its cost ledger, with each ledger row joined to its subagent. Finished orchestrator subagents with no ledger row are flagged.
+
+## Where the data comes from
+
+| Data | Path |
+|---|---|
+| Session and subagent transcripts | `~/.claude/projects/<project>/` |
+| Epic state and cost ledger | `~/.claude/epic-delivery/<epic>/state.json` and `ledger.jsonl` |
+| Archived flag and session titles | `~/Library/Application Support/Claude/claude-code-sessions/` |
+| Decision log | `<project>/evidence/decision-log.jsonl` |
+
+The viewer only reads these files. The app's session files are not a documented format: if an update changes them, archived sessions show as "turn ended" instead.
+
+## Limits
+
+- It cannot tell a permission prompt from a slow command while the tool call is still inside its expected time.
+- Transcript token totals count every API call, including repeated cache reads, so they are larger than the ledger's figures. The ledger is the measured cost.

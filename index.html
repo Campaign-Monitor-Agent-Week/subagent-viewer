@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Subagent viewer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #f7f7f8; --panel: #fff; --ink: #1d1d22; --muted: #6b6b76; --line: #e4e4e9;
+    --opus: #7c3aed; --sonnet: #2563eb; --haiku: #0d9488; --fable: #db2777; --other: #6b7280;
+    --run: #16a34a; --idle: #d97706; --done: #9ca3af;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 14px 20px; background: var(--panel); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+  h1 { font-size: 16px; margin: 0 8px 0 0; }
+  select, button { font: inherit; padding: 5px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fff; cursor: pointer; }
+  button[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+  .spacer { flex: 1; }
+  .live { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--run); }
+  .dot.off { background: var(--done); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; padding: 16px 20px 0; }
+  .tile { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .tile .v { font-size: 22px; font-weight: 600; }
+  .tile .k { font-size: 12px; color: var(--muted); }
+  main { display: grid; grid-template-columns: 1fr 340px; gap: 16px; padding: 16px 20px 40px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .card h2 { font-size: 13px; margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--line); display: flex; gap: 10px; align-items: center; }
+  .card h2 .legend { margin-left: auto; display: flex; gap: 10px; font-weight: 400; font-size: 12px; color: var(--muted); }
+  .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
+  #chart { overflow-x: auto; }
+  svg text { font: 12px -apple-system, BlinkMacSystemFont, sans-serif; fill: var(--ink); }
+  svg .muted { fill: var(--muted); font-size: 11px; }
+  svg .row:hover rect.bg { fill: #f2f2f6; }
+  svg .bar { cursor: pointer; }
+  svg .sel rect.bg { fill: #eef2ff; }
+  @keyframes pulse { 50% { opacity: .45; } }
+  svg .running { animation: pulse 1.4s ease-in-out infinite; }
+  #detail { padding: 14px; font-size: 13px; }
+  #detail dl { display: grid; grid-template-columns: 96px 1fr; gap: 6px 10px; margin: 0; }
+  #detail dt { color: var(--muted); }
+  #detail dd { margin: 0; word-break: break-word; }
+  #detail pre { white-space: pre-wrap; background: var(--bg); border-radius: 6px; padding: 8px; font-size: 12px; max-height: 220px; overflow: auto; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; color: #fff; }
+  .empty { color: var(--muted); padding: 20px 14px; }
+  .err { color: #b91c1c; padding: 10px 20px; }
+  .wide { grid-column: 1 / -1; }
+  .epic-body { padding: 14px; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 18px; }
+  .epic-body h3 { font-size: 12px; color: var(--muted); font-weight: 600; margin: 0 0 8px; text-transform: uppercase; letter-spacing: .03em; }
+  .stack { display: flex; height: 14px; border-radius: 4px; overflow: hidden; background: var(--line); }
+  .stack span { display: block; height: 100%; }
+  .keys { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .hbar { display: grid; grid-template-columns: 90px 1fr 70px; gap: 6px; align-items: center; font-size: 12px; margin-bottom: 5px; }
+  .hbar .track { background: var(--line); border-radius: 3px; height: 10px; }
+  .hbar .fill { height: 100%; border-radius: 3px; }
+  .hbar .n { text-align: right; font-variant-numeric: tabular-nums; }
+  table.ledger { width: 100%; border-collapse: collapse; font-size: 12px; }
+  table.ledger th, table.ledger td { text-align: left; padding: 6px 14px; border-top: 1px solid var(--line); }
+  table.ledger th { color: var(--muted); font-weight: 600; }
+  table.ledger td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  table.ledger tr.link { cursor: pointer; }
+  table.ledger tr.link:hover td { background: #f2f2f6; }
+  .warn { color: var(--idle); font-weight: 600; }
+  .note { font-size: 12px; color: var(--muted); padding: 0 14px 12px; }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Subagent viewer</h1>
+  <label>Project <select id="project" aria-label="Project"></select></label>
+  <div role="group" aria-label="Time range" id="ranges">
+    <button data-r="all" aria-pressed="true">All</button>
+    <button data-r="86400">24 h</button>
+    <button data-r="3600">1 h</button>
+    <button data-r="900">15 min</button>
+  </div>
+  <label><input type="checkbox" id="showDecisions" checked> Decision log</label>
+  <label><input type="checkbox" id="hideClosed" checked> Hide closed</label>
+  <div class="spacer"></div>
+  <button id="pause" aria-pressed="false">Pause</button>
+  <span class="live"><span class="dot" id="dot"></span><span id="updated">connecting…</span></span>
+</header>
+<div id="error" class="err" hidden></div>
+<section class="tiles" id="tiles"></section>
+<main>
+  <section class="card">
+    <h2>Timeline
+      <span class="legend">
+        <span><span class="sw" style="background:var(--opus)"></span>Opus</span>
+        <span><span class="sw" style="background:var(--sonnet)"></span>Sonnet</span>
+        <span><span class="sw" style="background:var(--haiku)"></span>Haiku</span>
+        <span><span class="sw" style="background:var(--fable)"></span>Fable</span>
+      </span>
+    </h2>
+    <div class="keys" id="statusLegend" style="padding:8px 14px 0"></div>
+    <div id="chart"></div>
+  </section>
+  <aside class="card">
+    <h2>Details</h2>
+    <div id="detail"><div class="empty">Click a row to see a session or subagent.</div></div>
+  </aside>
+  <section class="card wide" id="epics"></section>
+</main>
+<script>
+const POLL_MS = 3000;
+const ROW_H = 26, LABEL_W = 330, TOP = 46;
+let state = { project: null, range: "all", paused: false, selected: null, data: null, lastOk: 0 };
+const $ = (id) => document.getElementById(id);
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmtTok = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : String(n || 0);
+const fmtDur = (s) => { if (s == null) return "–"; s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}h ${m}m` : m ? `${m}m ${x}s` : `${x}s`; };
+const fmtTime = (t) => t ? new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "–";
+const fmtDate = (t) => t ? new Date(t * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "–";
+function family(m) { m = (m || "").toLowerCase(); for (const f of ["opus", "sonnet", "haiku", "fable"]) if (m.includes(f)) return f; return "other"; }
+const colour = (m) => `var(--${family(m)})`;
+const STATUS = {
+  running: { label: "running", colour: "#16a34a", active: true, help: "The model is replying." },
+  in_tool: { label: "in tool", colour: "#0ea5e9", active: true, help: "A tool call is open and still inside its expected time." },
+  waiting_subagent: { label: "waiting on subagent", colour: "#6366f1", active: true, help: "Waiting for a subagent it started, in the foreground or the background." },
+  waiting_you: { label: "waiting for you", colour: "#db2777", attention: true, help: "Asked you a question and is waiting for the answer." },
+  waiting: { label: "waiting", colour: "#d97706", attention: true, help: "A tool call is open past its expected time: probably a permission prompt or a stuck command." },
+  stopped: { label: "stopped", colour: "#dc2626", attention: true, help: "Not finished and no writes for 10 minutes, or interrupted." },
+  turn_ended: { label: "turn ended", colour: "#cbd5e1", help: "Ended its turn. For a session: waiting for your next message." },
+  done: { label: "done", colour: "#6b7280", help: "Subagent finished and handed back its result." },
+  closed: { label: "closed", colour: "#e5e7eb", help: "Session archived in the Claude app." },
+};
+const statusColour = (s) => (STATUS[s] || { colour: "#999" }).colour;
+const statusLabel = (s) => (STATUS[s] || { label: s }).label;
+const isActive = (s) => !!(STATUS[s] || {}).active;
+
+async function loadProjects() {
+  const r = await fetch("/api/projects").then((r) => r.json());
+  const sel = $("project");
+  sel.innerHTML = r.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.label)} (${p.sessions} sessions, ${p.subagents} subagents)</option>`).join("");
+  state.project = new URLSearchParams(location.search).get("project") || r.default || r.projects[0]?.id;
+  sel.value = state.project;
+}
+
+async function tick() {
+  if (state.paused || !state.project) return;
+  try {
+    const d = await fetch("/api/data?project=" + encodeURIComponent(state.project)).then((r) => r.json());
+    if (d.error) throw new Error(d.error);
+    state.data = d; state.lastOk = Date.now();
+    $("error").hidden = true;
+    render();
+  } catch (e) {
+    $("error").hidden = false; $("error").textContent = "Cannot reach the viewer server: " + e.message;
+    $("dot").classList.add("off");
+  }
+}
+
+function buildRows(d) {
+  const kids = {};
+  for (const a of d.agents) (kids[a.parent] ||= []).push(a);
+  const rows = [];
+  const walk = (id, depth) => { for (const a of kids[id] || []) { rows.push({ kind: "agent", depth, item: a }); walk(a.id, depth + 1); } };
+  const hide = $("hideClosed").checked;
+  const live = (a) => a.status !== "done" && a.status !== "turn_ended";
+  const hasLiveDescendant = (id) => (kids[id] || []).some((a) => live(a) || hasLiveDescendant(a.id));
+  for (const s of d.sessions) {
+    if (hide && s.status === "closed" && !hasLiveDescendant(s.id)) continue;
+    rows.push({ kind: "session", depth: 0, item: s }); walk(s.id, 1);
+  }
+  return rows;
+}
+
+function render() {
+  const d = state.data; if (!d) return;
+  const now = d.now;
+  const all = d.sessions.concat(d.agents);
+  const running = all.filter((x) => isActive(x.status)).length;
+  const attention = all.filter((x) => (STATUS[x.status] || {}).attention);
+  const tok = d.agents.reduce((n, a) => n + a.tokens.total, 0);
+  const out = d.agents.reduce((n, a) => n + a.tokens.output, 0);
+  const sesTok = d.sessions.reduce((n, s) => n + s.tokens.total, 0);
+  const byModel = {};
+  for (const a of d.agents) byModel[family(a.model)] = (byModel[family(a.model)] || 0) + 1;
+  $("tiles").innerHTML = [
+    ["Sessions", d.sessions.filter((x) => x.status !== "closed").length, `open · ${d.sessions.filter((x) => x.status === "closed").length} closed (archived)`],
+    ["Subagents", d.agents.length],
+    ["Active now", running, "running, in tool or waiting on a subagent"],
+    ["Needs attention", attention.length, attention.length ? attention.map((x) => statusLabel(x.status)).join(", ") : "nothing waiting or stopped"],
+    ["Subagent tokens", fmtTok(tok), `${fmtTok(out)} output`],
+    ["Session tokens", fmtTok(sesTok), "main threads only"],
+    ["By model", Object.entries(byModel).map(([k, v]) => `${v} ${k}`).join(" · ") || "–"],
+    ...((d.epics || []).length ? [
+      ["Ledger tokens", fmtTok(d.epics.flatMap((e) => e.ledger).reduce((n, r) => n + r.tokens, 0)), `${d.epics.flatMap((e) => e.ledger).length} rows · ${d.epics.map((e) => e.epic).join(", ")}`],
+      ["Not in ledger", d.agents.filter((a) => a.unlogged).length, "finished subagents with no ledger row"],
+    ] : []),
+  ].map(([k, v, sub]) => `<div class="tile"><div class="k">${k}</div><div class="v">${esc(v)}</div>${sub ? `<div class="k">${esc(sub)}</div>` : ""}</div>`).join("");
+
+  $("dot").classList.toggle("off", false);
+  $("updated").textContent = "live · updated " + new Date().toLocaleTimeString();
+
+  const rows = buildRows(d);
+  const starts = rows.map((r) => r.item.start).filter(Boolean);
+  let t0 = Math.min(...starts, now), t1 = now;
+  if (state.range !== "all") t0 = now - Number(state.range);
+  if (t1 - t0 < 60) t0 = t1 - 60;
+  const chartW = Math.max(document.getElementById("chart").clientWidth - LABEL_W - 20, 400);
+  const x = (t) => LABEL_W + Math.max(0, Math.min(1, (t - t0) / (t1 - t0))) * chartW;
+  const H = TOP + rows.length * ROW_H + 10;
+
+  const ticks = [];
+  const span = t1 - t0, steps = [60, 300, 900, 1800, 3600, 7200, 21600, 43200, 86400];
+  const step = steps.find((s) => span / s <= 10) || 86400 * 7;
+  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) ticks.push(t);
+
+  let svg = `<svg width="${LABEL_W + chartW + 20}" height="${H}" role="img" aria-label="Timeline of sessions and subagents">`;
+  for (const t of ticks) svg += `<line x1="${x(t)}" x2="${x(t)}" y1="${TOP - 6}" y2="${H}" stroke="var(--line)"/><text class="muted" x="${x(t) + 3}" y="${TOP - 10}">${fmtTime(t)}</text>`;
+  if ($("showDecisions").checked) {
+    for (const e of d.decisions) {
+      if (!e.at || e.at < t0) continue;
+      const c = e.by === "human" ? "var(--fable)" : "var(--muted)";
+      svg += `<g class="bar" data-dec="${esc(JSON.stringify(e))}"><rect x="${x(e.at) - 3}" y="6" width="6" height="14" rx="2" fill="${c}" opacity=".75"><title>${esc(fmtDate(e.at) + " · " + e.kind + " (" + e.by + ", " + e.role + ")\n" + e.what)}</title></rect></g>`;
+    }
+    svg += `<text class="muted" x="8" y="18">Decision log (pink = you)</text>`;
+  }
+  rows.forEach((r, i) => {
+    const y = TOP + i * ROW_H, it = r.item, key = r.kind + ":" + it.id;
+    const sel = state.selected === key ? " sel" : "";
+    const label = r.kind === "session" ? it.title : it.description;
+    const end = isActive(it.status) || (STATUS[it.status] || {}).attention ? now : (it.end || now);
+    svg += `<g class="row bar${sel}" data-key="${esc(key)}">`;
+    svg += `<rect class="bg" x="0" y="${y}" width="100%" height="${ROW_H}" fill="${r.kind === "session" ? "#fafafb" : "transparent"}"/>`;
+    svg += `<circle cx="${10 + r.depth * 16}" cy="${y + ROW_H / 2}" r="4" fill="${statusColour(it.status)}"><title>${esc(statusLabel(it.status) + ": " + (it.reason || ""))}</title></circle>`;
+    const maxChars = Math.floor((LABEL_W - 30 - r.depth * 16) / 6.6);
+    svg += `<text x="${20 + r.depth * 16}" y="${y + 17}" ${r.kind === "session" ? 'font-weight="600"' : ""}>${esc(label.length > maxChars ? label.slice(0, maxChars - 1) + "…" : label)}<title>${esc(label)}</title></text>`;
+    if (it.start && end >= t0) {
+      const bx = x(it.start), bw = Math.max(3, x(end) - bx);
+      const fill = r.kind === "session" ? "#c7c7d1" : colour(it.model);
+      svg += `<rect class="${isActive(it.status) ? "running" : ""}" x="${bx}" y="${y + 6}" width="${bw}" height="${ROW_H - 12}" rx="3" fill="${fill}"/>`;
+      if (!["done", "turn_ended", "closed"].includes(it.status)) svg += `<rect x="${bx + bw - 3}" y="${y + 4}" width="3" height="${ROW_H - 8}" fill="${statusColour(it.status)}"/>`;
+      const tk = it.ticket ? `${it.ticket.ticket} ${it.ticket.role} · ` : it.ledger ? `${it.ledger.ticket} ${it.ledger.role} · ` : "";
+      const lab = `${tk}${fmtDur(end - it.start)} · ${fmtTok(it.ledger ? it.ledger.tokens : it.tokens.total)}${it.ledger ? " (ledger)" : ""}`;
+      const lx = bx + bw + 6;
+      if (lx + 90 < LABEL_W + chartW + 20) {
+        svg += `<text class="muted" x="${lx}" y="${y + 17}">${esc(lab)}`;
+        if (it.status !== "done") svg += `<tspan fill="${it.status === "turn_ended" || it.status === "closed" ? "var(--muted)" : statusColour(it.status)}" font-weight="600"> · ${esc(statusLabel(it.status))}${it.since ? " " + fmtDur(now - it.since) : ""}</tspan>`;
+        if (it.unlogged) svg += `<tspan fill="var(--idle)" font-weight="600"> · ⚠ not in ledger</tspan>`;
+        svg += `</text>`;
+      }
+    }
+    svg += `</g>`;
+  });
+  svg += `<line x1="${x(now)}" x2="${x(now)}" y1="${TOP - 6}" y2="${H}" stroke="var(--run)" stroke-dasharray="3 3"/>`;
+  svg += `</svg>`;
+  $("statusLegend").innerHTML = Object.entries(STATUS).map(([k, v]) => `<span title="${esc(v.help)}"><span class="sw" style="background:${v.colour}"></span>${esc(v.label)}</span>`).join("");
+  $("chart").innerHTML = rows.length ? svg : `<div class="empty">No sessions in this project yet.</div>`;
+  renderDetail();
+  renderEpics();
+}
+
+const STATUS_COLOURS = { done: "var(--run)", in_review: "var(--opus)", in_progress: "var(--sonnet)", blocked: "#dc2626", human_waiting: "var(--fable)", planned: "#d4d4dc", abandoned: "#6b7280" };
+
+function hbars(map, colourOf) {
+  const max = Math.max(...Object.values(map), 1);
+  return Object.entries(map).sort((a, b) => b[1] - a[1]).map(([k, v]) =>
+    `<div class="hbar"><span>${esc(k)}</span><div class="track"><div class="fill" style="width:${(v / max) * 100}%;background:${colourOf(k)}"></div></div><span class="n">${fmtTok(v)}</span></div>`).join("");
+}
+
+function renderEpics() {
+  const d = state.data, el = $("epics");
+  if (!d.epics || !d.epics.length) { el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = d.epics.map((e) => {
+    const counts = {};
+    for (const t of e.tickets) counts[t.status || "planned"] = (counts[t.status || "planned"] || 0) + 1;
+    const n = e.tickets.length || 1;
+    const order = ["done", "in_review", "in_progress", "blocked", "human_waiting", "planned", "abandoned"];
+    const keys = order.filter((k) => counts[k]).concat(Object.keys(counts).filter((k) => !order.includes(k)));
+    const stack = keys.map((k) => `<span style="width:${(counts[k] / n) * 100}%;background:${STATUS_COLOURS[k] || "#999"}" title="${esc(k)}: ${counts[k]}"></span>`).join("");
+    const legend = keys.map((k) => `<span><span class="sw" style="background:${STATUS_COLOURS[k] || "#999"}"></span>${esc(k.replace("_", " "))} ${counts[k]}</span>`).join("");
+    const byRole = {}, byModel = {}, byTicket = {};
+    for (const r of e.ledger) {
+      byRole[r.role] = (byRole[r.role] || 0) + r.tokens;
+      byModel[r.model] = (byModel[r.model] || 0) + r.tokens;
+      byTicket[r.ticket] = (byTicket[r.ticket] || 0) + r.tokens;
+    }
+    const total = e.ledger.reduce((s, r) => s + r.tokens, 0), ms = e.ledger.reduce((s, r) => s + r.ms, 0);
+    const agentsById = Object.fromEntries(d.agents.map((a) => [a.id, a]));
+    const unlogged = d.agents.filter((a) => a.unlogged);
+    const rows = e.ledger.slice().reverse().map((r) => {
+      const a = r.agent && agentsById[r.agent];
+      return `<tr class="${a ? "link" : ""}" ${a ? `data-key="agent:${esc(a.id)}"` : ""}>
+        <td>${fmtDate(r.at)}</td><td>${esc(r.ticket)}</td><td>${esc(r.role)}${r.round ? ` · r${r.round}` : ""}</td>
+        <td><span class="sw" style="background:${colour(r.model)}"></span>${esc(r.model)}</td>
+        <td class="num">${fmtTok(r.tokens)}</td><td class="num">${fmtDur(r.ms / 1000)}</td>
+        <td>${a ? esc(a.description) : '<span class="warn">no matching subagent</span>'}</td></tr>`;
+    }).join("") + unlogged.map((a) => `<tr class="link" data-key="agent:${esc(a.id)}"><td>–</td><td>${esc(a.ticket ? a.ticket.ticket : "?")}</td><td>${esc(a.ticket ? a.ticket.role : "?")}</td>
+        <td><span class="sw" style="background:${colour(a.model)}"></span>${esc(family(a.model))}</td><td class="num">–</td><td class="num">${fmtDur(a.end - a.start)}</td>
+        <td>${esc(a.description)} <span class="warn">⚠ not in ledger</span></td></tr>`).join("");
+    return `<h2>Epic ${esc(e.epic)} · epic-delivery ledger <span class="legend">phase: ${esc(e.phase || "–")} · ${e.tickets.length} tickets · ${fmtTok(total)} tokens · ${fmtDur(ms / 1000)} agent time</span></h2>
+      <div class="epic-body">
+        <div><h3>Tickets by status</h3><div class="stack">${stack}</div><div class="keys">${legend}</div></div>
+        <div><h3>Ledger tokens by role</h3>${hbars(byRole, () => "var(--sonnet)") || '<span class="k">No rows yet</span>'}</div>
+        <div><h3>Ledger tokens by model</h3>${hbars(byModel, (m) => colour(m)) || '<span class="k">No rows yet</span>'}<h3 style="margin-top:12px">By ticket</h3>${hbars(byTicket, () => "#9ca3af")}</div>
+      </div>
+      <table class="ledger"><thead><tr><th>Logged</th><th>Ticket</th><th>Role</th><th>Model</th><th style="text-align:right">Tokens</th><th style="text-align:right">Time</th><th>Subagent</th></tr></thead><tbody>${rows || '<tr><td colspan="7">No ledger rows yet.</td></tr>'}</tbody></table>
+      <p class="note">Ledger tokens come from each subagent's completion notice. The timeline's transcript totals are larger because they add every API call, including repeated cache reads. Source: ${esc(e.path)}</p>`;
+  }).join("");
+}
+
+$("epics").addEventListener("click", (ev) => {
+  const tr = ev.target.closest("[data-key]");
+  if (tr) { state.selected = tr.dataset.key; render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
+});
+
+function find(key) {
+  const d = state.data; if (!d || !key) return null;
+  const [kind, id] = key.split(":");
+  const item = (kind === "session" ? d.sessions : d.agents).find((x) => x.id === id);
+  return item ? { kind, item } : null;
+}
+
+function renderDetail() {
+  const f = find(state.selected);
+  if (!f) return;
+  const it = f.item, d = state.data;
+  const end = ["done", "turn_ended", "closed"].includes(it.status) ? it.end : d.now;
+  const pill = `<span class="pill" style="background:${statusColour(it.status)};color:${it.status === "turn_ended" || it.status === "closed" ? "var(--ink)" : "#fff"}">${esc(statusLabel(it.status))}</span>` +
+    (it.since ? ` <span style="color:var(--muted)">for ${fmtDur(d.now - it.since)}</span>` : "") +
+    (it.reason ? `<br><span style="color:var(--muted)">${esc(it.reason)}</span>` : "");
+  const lt = it.last_tool ? `${esc(it.last_tool.name)} at ${fmtTime(it.last_tool.at)}${it.last_tool.summary ? `<br><span style="color:var(--muted)">${esc(it.last_tool.summary)}</span>` : ""}` : "–";
+  const children = d.agents.filter((a) => a.parent === it.id).length;
+  const rowsHtml = f.kind === "session" ? [
+    ["Session", `<code>${esc(it.id)}</code>`], ["Title", esc(it.title)], ["Status", pill], ["Model", esc(it.model || "–")],
+  ] : [
+    ["Task", esc(it.description)], ["Status", pill], ["Model", `<span class="sw" style="background:${colour(it.model)}"></span>${esc(it.model || it.model_alias || "–")}`],
+    ["Effort", esc(it.effort || "default")], ["Type", esc(it.type)], ["Depth", it.depth], ["Agent id", `<code>${esc(it.id)}</code>`],
+    ["Requests", it.requests],
+  ];
+  rowsHtml.push(
+    ["Started", fmtDate(it.start)], ["Last activity", fmtDate(it.end)], ["Duration", fmtDur(end && it.start ? end - it.start : null)],
+    ["Tokens", `${fmtTok(it.tokens.total)} total<br><span style="color:var(--muted)">${fmtTok(it.tokens.input)} in · ${fmtTok(it.tokens.cache_read)} cache read · ${fmtTok(it.tokens.output)} out</span>`],
+    ["Subagents", children], ["Last tool", lt],
+  );
+  if (f.kind === "agent" && (d.epics || []).length) {
+    const L = it.ledger, T = it.ticket;
+    rowsHtml.push(["Ticket", T ? `${esc(T.ticket)} (${esc(T.ticket_id)}) · ${esc(T.role)}` : L ? `${esc(L.ticket)} · ${esc(L.role)}` : "–"]);
+    rowsHtml.push(["Ledger", L
+      ? `${fmtTok(L.tokens)} tokens · ${fmtDur(L.ms / 1000)}${L.round ? ` · round ${L.round}` : ""}<br><span style="color:var(--muted)">logged ${fmtDate(L.at)}</span>`
+      : it.unlogged ? `<span class="warn">Not in the ledger.</span> Its tokens and time from the completion notice were not recorded.`
+      : "Not logged yet: it has not finished."]);
+  }
+  $("detail").innerHTML = `<dl>${rowsHtml.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>` +
+    (it.prompt ? `<p style="margin:12px 0 4px;color:var(--muted)">Brief (first 400 characters)</p><pre>${esc(it.prompt)}</pre>` : "");
+}
+
+$("chart").addEventListener("click", (e) => {
+  const g = e.target.closest("[data-key]");
+  if (g) { state.selected = g.dataset.key; render(); }
+});
+$("project").addEventListener("change", (e) => {
+  state.project = e.target.value; state.selected = null;
+  history.replaceState(null, "", "?project=" + encodeURIComponent(state.project)); tick();
+});
+$("ranges").addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.range = b.dataset.r;
+  for (const x of $("ranges").children) x.setAttribute("aria-pressed", x === b);
+  render();
+});
+$("showDecisions").addEventListener("change", render);
+$("hideClosed").addEventListener("change", render);
+$("pause").addEventListener("click", (e) => {
+  state.paused = !state.paused; e.target.setAttribute("aria-pressed", state.paused);
+  e.target.textContent = state.paused ? "Resume" : "Pause";
+  $("dot").classList.toggle("off", state.paused);
+  $("updated").textContent = state.paused ? "paused" : "resuming…";
+  if (!state.paused) tick();
+});
+window.addEventListener("resize", render);
+
+loadProjects().then(tick);
+setInterval(tick, POLL_MS);
+</script>
+</body>
+</html>
