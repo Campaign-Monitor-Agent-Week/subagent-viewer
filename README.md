@@ -1,6 +1,6 @@
 # Subagent viewer
 
-A live page that shows every Claude Code session on this Mac and the subagents each one started: what they work on, which model they use, what they cost, and whether they are working, waiting for you or stopped. It was built during Agent Week 2026 to watch the `/epic-delivery` orchestrator build Cadence (epic AW-17).
+A live page that shows every Claude Code session on this Mac, and on each remote Claude host you can reach over SSH, with the subagents each one started: what they work on, which model they use, what they cost, and whether they are working, waiting for you or stopped. It was built during Agent Week 2026 to watch the `/epic-delivery` orchestrator build Cadence (epic AW-17), and extended to watch the Campaign Director build (epic AW-140), whose agents run on the EC2 hosts `claude-host-1` to `claude-host-4`.
 
 Repository: https://github.com/Campaign-Monitor-Agent-Week/subagent-viewer (visible to members of the Campaign-Monitor-Agent-Week organisation). A mirror stays at https://git.campmon.com/AgentWeek2026/subagent-viewer.
 
@@ -20,7 +20,34 @@ Repository: https://github.com/Campaign-Monitor-Agent-Week/subagent-viewer (visi
 
 3. Open http://127.0.0.1:4317.
 
-Options: `--port 4317` and `--project aw-cadence` (part of the folder name under `~/.claude/projects` to open first). It needs Python 3.9 or later and nothing else. It listens on 127.0.0.1 only.
+Options: `--port 4317` and `--project aw-cadence` (part of the folder name under `~/.claude/projects` to open first, or `all`). It needs Python 3.9 or later and nothing else, plus `rsync` and `ssh` to read remote hosts. It listens on 127.0.0.1 only.
+
+## Watch every Claude host
+
+Run this one command on the laptop:
+
+```bash
+python3 ~/.claude/tools/subagent-viewer/server.py --project all
+```
+
+Then open http://127.0.0.1:4317. It shows the laptop's sessions and every host's sessions together, each labelled with its host.
+
+- **Which hosts:** by default, every alias in `~/.ssh/config` (and the files it includes) that matches `claude-host-*`. Change the pattern with `--host-pattern`, name hosts with `--hosts claude-host-1,claude-host-3`, or turn hosts off with `--hosts none`.
+- **How it reads a host:** every 10 seconds (`--sync-every`) it copies the host's `~/.claude/projects/` and `~/.claude/epic-delivery/` into `~/claude-host-history/<host>/claude/` with `rsync` over SSH. That is the same folder `make claude-host-history` in the CollectiveUnconscious repository copies to. It only reads from the host: it never writes there and does not touch running sessions.
+- **Hosts that are stopped or unreachable** show as offline in the header. The viewer keeps showing the sessions it copied before, and tries again every 30 seconds.
+- **The `all` view** shows every project on every host with a transcript written in the last 24 hours (`--all-hours`). Pick a single project from the list to see all of its history; the list is grouped by host.
+- **Host filter:** the Host list in the header shows one host at a time. Every row in the timeline starts with its host (`laptop`, `host 1` and so on), and the details panel shows the host, whether it is online and when it was last copied.
+- **Sessions grouped by ticket:** in "By ticket", a session whose folder name holds one ticket key (for example `cng-AW-1214-saved-trends-for-you`) is grouped under that ticket with its subagents. Other sessions stay in the Sessions group.
+
+SSH must work without a prompt (`ssh claude-host-1 true` returns at once), because the viewer runs SSH in batch mode.
+
+## Run the tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+The tests use fixture folders and a stubbed `rsync`, so they need no host.
 
 ## What it shows
 
@@ -52,6 +79,7 @@ Options: `--port 4317` and `--project aw-cadence` (part of the folder name under
 | Data | Path |
 |---|---|
 | Session and subagent transcripts | `~/.claude/projects/<project>/` |
+| Remote host transcripts and epic state | Copied from each host's `~/.claude/` to `~/claude-host-history/<host>/claude/` |
 | Epic state and cost ledger | `~/.claude/epic-delivery/<epic>/state.json` and `ledger.jsonl` |
 | Archived flag and session titles | `~/Library/Application Support/Claude/claude-code-sessions/` |
 | Decision log | `<project>/evidence/decision-log.jsonl` |
@@ -61,4 +89,6 @@ The viewer only reads these files. The app's session files are not a documented 
 ## Limits
 
 - It cannot tell a permission prompt from a slow command while the tool call is still inside its expected time.
+- A remote host's sessions are up to one copy interval (10 seconds by default) behind. While a host is offline, its sessions keep their last copied state, and turn "stopped" after 10 minutes.
+- Archived flags and app titles come from the laptop's Claude app only. Sessions on remote hosts never show as closed.
 - Transcript token totals count every API call, including repeated cache reads, so they are larger than the ledger's figures. The ledger is the measured cost.

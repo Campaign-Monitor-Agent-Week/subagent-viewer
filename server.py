@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
 """Live viewer for Claude Code sessions and their subagents.
 
-  python3 server.py [--port 4317] [--project aw-cadence]
+  python3 server.py [--port 4317] [--project aw-cadence] [--hosts auto]
 
 Reads ~/.claude/projects on every request, so new sessions and subagents
 appear without a restart. Binds to 127.0.0.1 only.
 """
-import argparse, json, os, re, threading, time
+import argparse, fnmatch, glob, json, os, re, subprocess, threading, time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-ROOT = Path.home() / ".claude" / "projects"
-EPICS = Path.home() / ".claude" / "epic-delivery"
+CLAUDE_DIR = Path.home() / ".claude"
 APP_SESSIONS = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
+HOSTS_DIR = Path.home() / "claude-host-history"
+SSH_CONFIG = Path.home() / ".ssh" / "config"
+LOCAL_HOST = "laptop"
+ALL_PROJECTS = "all"
+HOST_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+TICKET_KEY = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
+RSYNC_OK = {0, 23, 24}
+OFFLINE_RETRY_S = 30
 HERE = Path(__file__).resolve().parent
 RESOLVED_FILE = HERE / "data" / "resolved.json"
 RESOLVE_KEY = re.compile(r"^(agent|session|group):[A-Za-z0-9_.-]{1,80}$")
@@ -25,6 +32,170 @@ ASKS_USER = {"AskUserQuestion", "ExitPlanMode"}
 SPAWNS_AGENT = {"Agent", "Task"}
 
 _cache = {}
+ALL_HOURS = 24
+
+
+class HostSync:
+    def __init__(self, host, dest, every=10, timeout=300, run=subprocess.run, clock=time.time):
+        if not HOST_NAME.match(host or ""):
+            raise ValueError(f"not an SSH host alias: {host!r}")
+        self.host, self.dest, self.every, self.timeout = host, Path(dest), every, timeout
+        self._run, self._clock = run, clock
+        self.state, self.last_ok, self.last_try, self.error = "connecting", None, None, None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+
+    def command(self):
+        return ["rsync", "-az", "--timeout=30", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=8",
+                "--include=/projects/***", "--include=/epic-delivery/***", "--exclude=*",
+                f"{self.host}:.claude/", f"{self.dest}/"]
+
+    def once(self):
+        self.dest.mkdir(parents=True, exist_ok=True)
+        try:
+            r = self._run(self.command(), capture_output=True, text=True, timeout=self.timeout)
+            ok = r.returncode in RSYNC_OK
+            err = None if ok else (last_line(r.stderr) or f"rsync exited with code {r.returncode}")
+        except subprocess.TimeoutExpired:
+            ok, err = False, f"No answer within {self.timeout} s."
+        except OSError as e:
+            ok, err = False, str(e)
+        with self._lock:
+            self.last_try = self._clock()
+            if ok:
+                self.state, self.last_ok, self.error = "online", self.last_try, None
+            else:
+                self.state, self.error = "offline", err
+        return ok
+
+    def status(self):
+        with self._lock:
+            return {"state": self.state, "last_ok": self.last_ok, "last_try": self.last_try, "error": self.error}
+
+    def loop(self):
+        while not self._stop.is_set():
+            self.once()
+            self._stop.wait(self.every if self.state == "online" else max(self.every, OFFLINE_RETRY_S))
+
+    def start(self):
+        threading.Thread(target=self.loop, name=f"sync-{self.host}", daemon=True).start()
+
+    def stop(self):
+        self._stop.set()
+
+
+def last_line(text):
+    lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
+    return lines[-1][:300] if lines else None
+
+
+class Source:
+    def __init__(self, host, claude_dir, app_sessions=None, sync=None, remote=None):
+        self.host = host
+        self.projects = Path(claude_dir) / "projects"
+        self.epics = Path(claude_dir) / "epic-delivery"
+        self.app_sessions = app_sessions
+        self.sync = sync
+        self.remote = sync is not None if remote is None else remote
+
+    def project_id(self, folder):
+        return f"{self.host}:{folder}" if self.remote else folder
+
+    def status(self):
+        if self.sync:
+            return {"name": self.host, "remote": True, **self.sync.status()}
+        state = "online" if self.remote else "local"
+        return {"name": self.host, "remote": self.remote, "state": state, "last_ok": None,
+                "last_try": None, "error": None}
+
+
+SOURCES = [Source(LOCAL_HOST, CLAUDE_DIR, APP_SESSIONS)]
+
+
+def ssh_aliases(config=None, pattern="claude-host-*"):
+    found = []
+
+    def read(path, depth):
+        if depth > 5:
+            return
+        try:
+            lines = Path(path).read_text(errors="replace").splitlines()
+        except OSError:
+            return
+        for line in lines:
+            parts = line.strip().replace("=", " ", 1).split(None, 1)
+            if len(parts) < 2 or parts[0].startswith("#"):
+                continue
+            key, value = parts[0].lower(), parts[1]
+            if key == "include":
+                for pat in value.split():
+                    pat = os.path.expanduser(pat)
+                    if not os.path.isabs(pat):
+                        pat = str(config.parent / pat)
+                    for f in sorted(glob.glob(pat)):
+                        read(f, depth + 1)
+            elif key == "host":
+                for name in value.split():
+                    if (fnmatch.fnmatch(name, pattern) and not set("*?!") & set(name)
+                            and HOST_NAME.match(name) and name not in found):
+                        found.append(name)
+
+    config = Path(config or SSH_CONFIG)
+    read(config, 0)
+    return found
+
+
+def mtime(p):
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0
+
+
+def session_last_write(pdir, sid):
+    paths = [pdir / f"{sid}.jsonl", *(pdir / sid / "subagents").glob("*.jsonl")]
+    return max(mtime(x) for x in paths)
+
+
+def folder_last_write(pdir):
+    paths = [*pdir.glob("*.jsonl"), *pdir.glob("*/subagents/*.jsonl")]
+    return max((mtime(x) for x in paths), default=0)
+
+
+def find_project(pid):
+    if not isinstance(pid, str) or not pid:
+        return None
+    host, sep, folder = pid.partition(":")
+    if not sep:
+        host, folder = LOCAL_HOST, pid
+    if not folder or "/" in folder or "\\" in folder or folder in (".", ".."):
+        return None
+    for s in SOURCES:
+        if s.host == host and s.remote == bool(sep):
+            d = s.projects / folder
+            if d.parent == s.projects and d.is_dir():
+                return s, d
+    return None
+
+
+def project_dirs(pid, cutoff):
+    if pid == ALL_PROJECTS:
+        out = []
+        for s in SOURCES:
+            if s.projects.is_dir():
+                out.extend((s, d) for d in sorted(s.projects.iterdir())
+                           if d.is_dir() and folder_last_write(d) >= cutoff)
+        return out
+    hit = find_project(pid)
+    return [hit] if hit else None
+
+
+def ticket_key(cwd, title):
+    for text in (Path(cwd).name if cwd else "", title or ""):
+        keys = set(TICKET_KEY.findall(text))
+        if len(keys) == 1:
+            return keys.pop()
+    return None
 
 
 def parse_ts(s):
@@ -72,6 +243,8 @@ def scan_transcript(path):
                                                          if isinstance(b, dict) and b.get("type") == "text"]
                 results = [b.get("tool_use_id") for b in (c if isinstance(c, list) else [])
                            if isinstance(b, dict) and b.get("type") == "tool_result"]
+                if rec.get("isCompactSummary") or (texts and not results and all(is_local_command(x) for x in texts)):
+                    continue
                 if prompt is None and texts:
                     prompt = texts[0]
                 for rid in results:
@@ -125,6 +298,13 @@ def scan_transcript(path):
     }
     _cache[str(path)] = (key, out)
     return out
+
+
+LOCAL_COMMAND_TAGS = ("<local-command-", "<command-name>", "<command-message>", "<command-args>")
+
+
+def is_local_command(text):
+    return isinstance(text, str) and text.lstrip().startswith(LOCAL_COMMAND_TAGS)
 
 
 def tool_limit(name, inp):
@@ -183,16 +363,16 @@ def tool_summary(name, inp):
 _app_cache = {}
 
 
-def app_sessions():
+def app_sessions(root=APP_SESSIONS):
     """Map transcript id -> the desktop app's record of that session (archived flag, title).
 
     These are the app's internal files, not a documented format. Anything missing just means
     the viewer cannot tell, so callers fall back to the transcript alone.
     """
     out = {}
-    if not APP_SESSIONS.is_dir():
+    if not root or not root.is_dir():
         return out
-    for f in APP_SESSIONS.glob("*/*/local_*.json"):
+    for f in root.glob("*/*/local_*.json"):
         try:
             st = f.stat()
         except OSError:
@@ -219,44 +399,62 @@ def read_json(p):
 
 def list_projects():
     out = []
-    for d in ROOT.iterdir():
-        if not d.is_dir():
+    for s in SOURCES:
+        if not s.projects.is_dir():
             continue
-        sessions = list(d.glob("*.jsonl"))
-        if not sessions:
-            continue
-        out.append({"id": d.name, "label": label_of(d.name), "sessions": len(sessions),
-                    "subagents": sum(1 for _ in d.glob("*/subagents/*.meta.json")),
-                    "updated": max(p.stat().st_mtime for p in sessions)})
+        for d in s.projects.iterdir():
+            if not d.is_dir():
+                continue
+            sessions = list(d.glob("*.jsonl"))
+            if not sessions:
+                continue
+            out.append({"id": s.project_id(d.name), "host": s.host, "label": label_of(d.name, s.remote),
+                        "sessions": len(sessions),
+                        "subagents": sum(1 for _ in d.glob("*/subagents/*.meta.json")),
+                        "updated": max(mtime(p) for p in sessions)})
     out.sort(key=lambda x: -x["updated"])
     return out
 
 
-def label_of(folder):
+def label_of(folder, remote=False):
+    if remote:
+        return re.sub(r"^-(home|Users)-[^-]+-", "", folder)
     home = str(Path.home()).replace("/", "-").replace(".", "-")
     return folder[len(home) + 1:] if folder.startswith(home + "-") else folder
 
 
-def project_data(project_id):
-    pdir = ROOT / project_id
-    if not pdir.is_dir() or pdir.parent != ROOT:
-        return {"error": "unknown project"}
-    now = time.time()
-    app = app_sessions()
-    sessions, agents = [], []
-    cwd = None
+def hosts_status():
+    return [s.status() for s in SOURCES]
+
+
+EMPTY_SCAN = {"start": None, "end": None, "tokens": {"total": 0, "output": 0, "input": 0, "cache_read": 0},
+              "requests": 0, "model": None, "tool_use_ids": set(), "last_tool": None, "prompt": "",
+              "activity": {"kind": None, "at": None, "open": []}}
+
+
+def collect(source, pdir, app, sessions, agents, cwds, cutoff):
+    pid = source.project_id(pdir.name)
     for sp in pdir.glob("*.jsonl"):
         sid = sp.stem
         released = read_json(pdir / f"{sid}.desktop-released.json")
         if isinstance(released, dict) and released.get("reason") == "delete":
             continue
-        s = scan_transcript(sp)
-        cwd = cwd or s["cwd"]
+        if cutoff and session_last_write(pdir, sid) < cutoff:
+            continue
+        try:
+            s = scan_transcript(sp)
+        except OSError:
+            continue
+        if s["cwd"] and (source, s["cwd"]) not in cwds:
+            cwds.append((source, s["cwd"]))
         title = read_json(pdir / sid / "custom-title.json")
         title = title.get("title") or title.get("customTitle") if isinstance(title, dict) else None
+        named = title or (app.get(sid) or {}).get("title")
         sessions.append({
             "app": app.get(sid),
-            "id": sid, "title": title or (app.get(sid) or {}).get("title") or (s["prompt"].strip().splitlines() or [sid[:8]])[0][:120],
+            "id": sid, "title": named or (s["prompt"].strip().splitlines() or [sid[:8]])[0][:120],
+            "host": source.host, "project": pid, "workdir": Path(s["cwd"]).name if s["cwd"] else None,
+            "ticket_key": ticket_key(s["cwd"], named),
             "start": s["start"], "end": s["end"], "tokens": s["tokens"], "model": s["model"],
             "last_tool": s["last_tool"], "_tools": s["tool_use_ids"],
             "_act": s["activity"], "_finished": False,
@@ -265,13 +463,12 @@ def project_data(project_id):
             aid = mp.name[: -len(".meta.json")]
             meta = read_json(mp)
             tp = mp.with_name(aid + ".jsonl")
-            a = scan_transcript(tp) if tp.exists() else {"start": None, "end": None, "mtime": mp.stat().st_mtime,
-                                                         "tokens": {"total": 0, "output": 0, "input": 0, "cache_read": 0},
-                                                         "requests": 0, "model": None, "tool_use_ids": set(),
-                                                         "last_tool": None, "prompt": "",
-                                                         "activity": {"kind": None, "at": None, "open": []}}
+            try:
+                a = scan_transcript(tp) if tp.exists() else EMPTY_SCAN
+            except OSError:
+                a = EMPTY_SCAN
             agents.append({
-                "id": aid, "session": sid, "description": meta.get("description") or aid,
+                "id": aid, "session": sid, "host": source.host, "description": meta.get("description") or aid,
                 "type": meta.get("agentType"), "model": a["model"] or meta.get("model"),
                 "model_alias": meta.get("model"), "effort": meta.get("effort"),
                 "depth": meta.get("spawnDepth", 1), "background": meta.get("requestShape") == "background",
@@ -280,6 +477,20 @@ def project_data(project_id):
                 "_spawn": meta.get("toolUseId"), "_tools": a["tool_use_ids"],
                 "_act": a["activity"], "_finished": bool(meta.get("finished")),
             })
+
+
+def project_data(project_id, all_hours=None):
+    now = time.time()
+    cutoff = now - (all_hours or ALL_HOURS) * 3600 if project_id == ALL_PROJECTS else 0
+    dirs = project_dirs(project_id, cutoff)
+    if dirs is None:
+        return {"error": "unknown project"}
+    sessions, agents, cwds, apps = [], [], [], {}
+    for source, pdir in dirs:
+        key = str(source.app_sessions)
+        if key not in apps:
+            apps[key] = app_sessions(source.app_sessions) if source.app_sessions else {}
+        collect(source, pdir, apps[key], sessions, agents, cwds, cutoff)
     owners = {}
     for s in sessions:
         for t in s["_tools"]:
@@ -313,22 +524,34 @@ def project_data(project_id):
         s.pop("_tools")
     sessions.sort(key=lambda s: s["start"] or 0)
     agents.sort(key=lambda a: a["start"] or 0)
-    decisions = []
-    if cwd:
+    decisions, logs, found = [], set(), {}
+    for source, cwd in cwds:
         dl = Path(cwd) / "evidence" / "decision-log.jsonl"
-        if dl.exists():
-            for line in dl.read_text(errors="replace").splitlines():
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                decisions.append({"at": parse_ts(r.get("at", "")), "kind": r.get("kind"), "by": r.get("by"),
-                                  "role": r.get("role"), "what": r.get("what"), "ref": r.get("ref")})
-    epics = [attach_epic(e, agents) for e in epics_for(cwd)]
+        if source.remote or dl in logs or not dl.exists():
+            continue
+        logs.add(dl)
+        for line in dl.read_text(errors="replace").splitlines():
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            decisions.append({"at": parse_ts(r.get("at", "")), "kind": r.get("kind"), "by": r.get("by"),
+                              "role": r.get("role"), "what": r.get("what"), "ref": r.get("ref")})
+    decisions.sort(key=lambda e: e["at"] or 0)
+    for source, cwd in cwds:
+        for e in epics_for(source, cwd):
+            found.setdefault(str(e["dir"]), e)
+    epics = [attach_epic(e, agents) for e in found.values()]
+    by_session = {s["id"]: s for s in sessions}
+    for a in agents:
+        key = (by_session.get(a["session"]) or {}).get("ticket_key")
+        if not a.get("group") and key:
+            a["group"] = {"key": key, "role": None}
     agents = [a for a in agents if (a.get("group") or {}).get("key") != "SYNC"]
     resolved = effective_resolved(load_resolved().get(project_id, {}), agents, epics)
-    return {"project": project_id, "cwd": cwd, "now": now, "sessions": sessions,
-            "agents": agents, "decisions": decisions, "epics": epics, "resolved": resolved}
+    return {"project": project_id, "cwd": cwds[0][1] if cwds else None, "now": now, "sessions": sessions,
+            "agents": agents, "decisions": decisions, "epics": epics, "resolved": resolved,
+            "hosts": hosts_status()}
 
 
 def effective_resolved(saved, agents, epics):
@@ -373,11 +596,11 @@ def set_resolved(project_id, key, resolved):
         return items
 
 
-def epics_for(cwd):
-    if not cwd or not EPICS.is_dir():
+def epics_for(source, cwd):
+    if not cwd or not source.epics.is_dir():
         return []
     out = []
-    for d in sorted(EPICS.iterdir()):
+    for d in sorted(source.epics.iterdir()):
         st = read_json(d / "state.json")
         if not isinstance(st, dict) or st.get("main_checkout") != cwd:
             continue
@@ -537,8 +760,9 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/":
                 return self.send(200, (HERE / "index.html").read_bytes(), "text/html; charset=utf-8")
             if u.path == "/api/projects":
-                return self.send(200, json.dumps({"projects": list_projects(),
-                                                  "default": self.default_project}), "application/json")
+                return self.send(200, json.dumps({"projects": list_projects(), "default": self.default_project,
+                                                  "hosts": hosts_status(), "all_hours": ALL_HOURS}),
+                                 "application/json")
             if u.path == "/api/data":
                 pid = (q.get("project") or [self.default_project])[0]
                 return self.send(200, json.dumps(project_data(pid)), "application/json")
@@ -563,7 +787,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path != "/api/resolve":
             return self.send(404, json.dumps({"error": "not found"}), "application/json")
         pid, keys = body.get("project"), body.get("keys") or [body.get("key")]
-        if not pid or not (ROOT / pid).is_dir() or (ROOT / pid).parent != ROOT:
+        if pid != ALL_PROJECTS and not find_project(pid):
             return self.send(400, json.dumps({"error": "unknown project"}), "application/json")
         if not keys or not all(isinstance(k, str) and RESOLVE_KEY.match(k) for k in keys):
             return self.send(400, json.dumps({"error": "bad key"}), "application/json")
@@ -573,17 +797,56 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, json.dumps({"resolved": items}), "application/json")
 
 
+def parse_hosts(value, pattern, config=None):
+    if value == "auto":
+        return ssh_aliases(config, pattern)
+    if value in ("", "none"):
+        return []
+    hosts = [h.strip() for h in value.split(",") if h.strip()]
+    bad = [h for h in hosts if not HOST_NAME.match(h) or h == LOCAL_HOST]
+    if bad:
+        raise SystemExit(f"Not an SSH host alias: {', '.join(bad)}")
+    return list(dict.fromkeys(hosts))
+
+
+def add_hosts(hosts, hosts_dir, every):
+    for h in hosts:
+        sync = HostSync(h, Path(hosts_dir) / h / "claude", every=every)
+        SOURCES.append(Source(h, sync.dest, sync=sync))
+        sync.start()
+
+
+def pick_default(project):
+    if project == ALL_PROJECTS:
+        return ALL_PROJECTS
+    ids = [p["id"] for p in list_projects()]
+    match = [i for i in ids if i.endswith(project)] or [i for i in ids if project in i]
+    return match[0] if match else None
+
+
 def main():
+    global ALL_HOURS
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=4317)
     ap.add_argument("--project", default="aw-cadence",
-                    help="substring of the ~/.claude/projects folder to open first")
+                    help="substring of the ~/.claude/projects folder to open first, or 'all'")
+    ap.add_argument("--hosts", default="auto",
+                    help="comma-separated SSH host aliases to read, 'auto' for every alias matching "
+                         "--host-pattern in ~/.ssh/config, or 'none' for this computer only")
+    ap.add_argument("--host-pattern", default="claude-host-*")
+    ap.add_argument("--hosts-dir", default=str(HOSTS_DIR),
+                    help="where each host's transcripts are copied, one folder per host")
+    ap.add_argument("--sync-every", type=float, default=10, help="seconds between copies from each host")
+    ap.add_argument("--all-hours", type=float, default=ALL_HOURS,
+                    help="in the 'all' view, show sessions written to in this many hours")
     a = ap.parse_args()
-    match = [p["id"] for p in list_projects() if p["id"].endswith(a.project)] or \
-            [p["id"] for p in list_projects() if a.project in p["id"]]
-    Handler.default_project = match[0] if match else None
+    ALL_HOURS = a.all_hours
+    hosts = parse_hosts(a.hosts, a.host_pattern)
+    add_hosts(hosts, a.hosts_dir, a.sync_every)
+    Handler.default_project = pick_default(a.project)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
-    print(f"Subagent viewer on http://127.0.0.1:{a.port}  (project: {Handler.default_project})", flush=True)
+    print(f"Subagent viewer on http://127.0.0.1:{a.port}  (project: {Handler.default_project}; "
+          f"hosts: {', '.join([LOCAL_HOST, *hosts])})", flush=True)
     srv.serve_forever()
 
 
