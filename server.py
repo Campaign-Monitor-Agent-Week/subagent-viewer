@@ -324,7 +324,7 @@ def project_data(project_id):
                     continue
                 decisions.append({"at": parse_ts(r.get("at", "")), "kind": r.get("kind"), "by": r.get("by"),
                                   "role": r.get("role"), "what": r.get("what"), "ref": r.get("ref")})
-    epics = [attach_epic(e, agents) for e in epics_for(cwd)]
+    epics = [attach_epic(e, agents, decisions) for e in epics_for(cwd)]
     agents = [a for a in agents if (a.get("group") or {}).get("key") != "SYNC"]
     resolved = effective_resolved(load_resolved().get(project_id, {}), agents, epics)
     return {"project": project_id, "cwd": cwd, "now": now, "sessions": sessions,
@@ -445,20 +445,47 @@ def assign_groups(agents, tickets):
         a["group"] = {"key": key, "role": role} if key else None
 
 
-def ticket_stage(t):
+APPROVAL_PR = re.compile(r"\b(?:pull request|PR)\s+(\d+)", re.I)
+APPROVAL_KEY = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
+
+
+def approvals_from(decisions):
+    """Ticket keys and pull request numbers the operator approved for merging, from the decision log.
+
+    The orchestrator logs each chat approval as a human decision but does not always write
+    approved_head into state.json. Wording varies, so match per clause: "Approve merging AW-687
+    (PR 27); hold AW-680" approves AW-687 only.
+    """
+    keys, prs = set(), set()
+    for e in decisions:
+        if e.get("by") != "human":
+            continue
+        for clause in re.split(r"[;.]\s", e.get("what") or ""):
+            if re.search(r"\bapprov", clause, re.I) and re.search(r"\bmerg", clause, re.I):
+                keys.update(APPROVAL_KEY.findall(clause))
+                prs.update(int(n) for n in APPROVAL_PR.findall(clause))
+    return keys, prs
+
+
+def ticket_stage(t, approvals=(set(), set())):
     """The ticket's place in the merge flow, finer than state.json's status.
 
-    epic-delivery records approved_head when the operator approves a pull request and merged_at
-    when it lands, so an approved ticket can sit between the two while the merge gate re-runs.
+    state.json marks a merged ticket done but only sometimes sets merged_at, so a done ticket with
+    a pull request counts as merged. An approval sits between review and merge while the
+    orchestrator re-runs the merge gate.
     """
-    if t.get("merged_at") or t.get("merged_as"):
+    status = t.get("status") or "planned"
+    if t.get("merged_at") or t.get("merged_as") or (status == "done" and (t.get("pr") or t.get("pr_url"))):
         return "merged"
-    if t.get("approved_head") and t.get("status") in ("done", "in_review"):
+    if status == "done":
+        return "done"
+    keys, prs = approvals
+    if t.get("approved_head") or t.get("key") in keys or t.get("pr") in prs:
         return "waiting_merge"
-    return t.get("status") or "planned"
+    return status
 
 
-def attach_epic(epic, agents):
+def attach_epic(epic, agents, decisions=()):
     """Join ledger rows to subagents.
 
     Ledger rows carry no agent id. state.json names the agent behind each ticket role, and the
@@ -468,9 +495,10 @@ def attach_epic(epic, agents):
     st = epic["state"]
     by_agent = {}
     tickets = []
+    approvals = approvals_from(decisions)
     for t in st.get("tickets") or []:
         tickets.append({"id": t.get("id"), "key": t.get("key"), "summary": t.get("summary"),
-                        "status": t.get("status"), "stage": ticket_stage(t), "kind": t.get("kind"), "branch": t.get("branch"),
+                        "status": t.get("status"), "stage": ticket_stage(t, approvals), "kind": t.get("kind"), "branch": t.get("branch"),
                         "pr_url": t.get("pr_url"), "review_rounds": t.get("review_rounds"),
                         "merged_at": parse_ts(t.get("merged_at") or "")})
         for ag in t.get("agents") or []:
