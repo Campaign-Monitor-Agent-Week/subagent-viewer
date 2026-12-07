@@ -69,6 +69,10 @@
   table.ledger tr.link:hover td { background: #f2f2f6; }
   .warn { color: var(--idle); font-weight: 600; }
   .note { font-size: 12px; color: var(--muted); padding: 0 14px 12px; }
+  .hosts { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+  .host-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border: 1px solid var(--line); border-radius: 99px; color: var(--ink); }
+  .host-chip .dot.wait { background: var(--idle); }
+  .host-chip .age { color: var(--muted); }
   @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -76,6 +80,7 @@
 <header>
   <h1>Subagent viewer</h1>
   <label>Project <select id="project" aria-label="Project"></select></label>
+  <label>Host <select id="host" aria-label="Host"><option value="all">All hosts</option></select></label>
   <div role="group" aria-label="Group by" id="groupBy">
     <button data-g="ticket" aria-pressed="true">By ticket</button>
     <button data-g="session" aria-pressed="false">By session</button>
@@ -90,6 +95,7 @@
   <label><input type="checkbox" id="hideClosed" checked> Hide closed</label>
   <label><input type="checkbox" id="hideFinished"> Hide finished</label>
   <div class="spacer"></div>
+  <div class="hosts" id="hosts" aria-label="Host status"></div>
   <button id="pause" aria-pressed="false">Pause</button>
   <span class="live"><span class="dot" id="dot"></span><span id="updated">connecting…</span></span>
 </header>
@@ -117,7 +123,8 @@
 <script>
 const POLL_MS = 3000;
 const ROW_H = 26, LABEL_W = 330, TOP = 46;
-let state = { project: null, range: "all", paused: false, selected: null, data: null, lastOk: 0,
+let state = { project: null, range: "all", paused: false, selected: null, data: null, raw: null, lastOk: 0,
+  host: localStorage.getItem("sv.host") || "all", hosts: [], allHours: 24,
   groupBy: localStorage.getItem("sv.groupBy") || "ticket",
   collapsed: new Set(JSON.parse(localStorage.getItem("sv.collapsed") || "[]")) };
 const saveCollapsed = () => localStorage.setItem("sv.collapsed", JSON.stringify([...state.collapsed]));
@@ -147,13 +154,69 @@ const STATUS = {
 const statusColour = (s) => (STATUS[s] || { colour: "#999" }).colour;
 const statusLabel = (s) => (STATUS[s] || { label: s }).label;
 const isActive = (s) => !!(STATUS[s] || {}).active;
+const HOST_COLOURS = ["#0f766e", "#b45309", "#1d4ed8", "#9d174d", "#4d7c0f", "#7c2d12", "#6d28d9", "#0e7490"];
+const LOCAL_COLOUR = "#3f3f46";
+const HOST_STATE = {
+  local: { dot: "", label: "this computer" },
+  online: { dot: "", label: "online" },
+  connecting: { dot: "wait", label: "connecting" },
+  offline: { dot: "off", label: "offline" },
+};
+const hostInfo = (name) => state.hosts.find((h) => h.name === name);
+function hostColour(name) {
+  const i = state.hosts.filter((h) => h.remote).findIndex((h) => h.name === name);
+  return i < 0 ? LOCAL_COLOUR : HOST_COLOURS[i % HOST_COLOURS.length];
+}
+const shortHost = (name) => String(name || "").replace(/^claude-host-/, "host ");
+const multiHost = () => state.hosts.length > 1 && state.host === "all";
+function hostAge(h) {
+  if (!h || !h.remote) return "";
+  if (h.state === "offline") return h.last_ok ? `last copied ${fmtDur(Date.now() / 1000 - h.last_ok)} ago` : "never reached";
+  return h.last_ok ? `copied ${fmtDur(Date.now() / 1000 - h.last_ok)} ago` : "first copy running";
+}
+function hostLine(name) {
+  const h = hostInfo(name);
+  const st = h ? (HOST_STATE[h.state] || { label: h.state }).label : "unknown";
+  const age = hostAge(h);
+  return `<span style="color:${hostColour(name)};font-weight:600">${esc(name || "–")}</span> · ${esc(st)}${age ? ` · ${esc(age)}` : ""}` +
+    (h && h.error ? `<br><span style="color:var(--muted)">${esc(h.error)}</span>` : "");
+}
+
+function viewOf(d) {
+  if (state.host === "all") return d;
+  const mine = (x) => x.host === state.host;
+  return { ...d, sessions: d.sessions.filter(mine), agents: d.agents.filter(mine) };
+}
+
+function renderHosts() {
+  const sel = $("host");
+  const want = state.host;
+  sel.innerHTML = `<option value="all">All hosts</option>` + state.hosts.map((h) =>
+    `<option value="${esc(h.name)}">${esc(h.name)}${h.state === "offline" ? " (offline)" : ""}</option>`).join("");
+  sel.value = state.hosts.some((h) => h.name === want) ? want : "all";
+  if (sel.value !== want) { state.host = "all"; }
+  $("hosts").innerHTML = state.hosts.length > 1 ? state.hosts.map((h) => {
+    const s = HOST_STATE[h.state] || { dot: "off", label: h.state };
+    const age = hostAge(h);
+    const tip = `${h.name}: ${s.label}${age ? ", " + age : ""}${h.error ? ". " + h.error : ""}`;
+    return `<span class="host-chip" title="${esc(tip)}"><span class="dot ${s.dot}"></span><span style="color:${hostColour(h.name)};font-weight:600">${esc(h.name)}</span><span class="age">${esc(s.label)}</span></span>`;
+  }).join("") : "";
+}
 
 async function loadProjects() {
   const r = await fetch("/api/projects").then((r) => r.json());
+  state.hosts = r.hosts || [];
+  state.allHours = r.all_hours || 24;
   const sel = $("project");
-  sel.innerHTML = r.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.label)} (${p.sessions} sessions, ${p.subagents} subagents)</option>`).join("");
+  const opt = (p) => `<option value="${esc(p.id)}">${esc(p.label)} (${p.sessions} sessions, ${p.subagents} subagents)</option>`;
+  const all = `<option value="all">All projects on every host, last ${esc(state.allHours)} h</option>`;
+  const names = state.hosts.length ? state.hosts.map((h) => h.name) : [...new Set(r.projects.map((p) => p.host))];
+  sel.innerHTML = all + (names.length > 1
+    ? names.map((n) => { const ps = r.projects.filter((p) => p.host === n); return ps.length ? `<optgroup label="${esc(n)}">${ps.map(opt).join("")}</optgroup>` : ""; }).join("")
+    : r.projects.map(opt).join(""));
   state.project = new URLSearchParams(location.search).get("project") || r.default || r.projects[0]?.id;
   sel.value = state.project;
+  renderHosts();
 }
 
 async function tick() {
@@ -161,7 +224,9 @@ async function tick() {
   try {
     const d = await fetch("/api/data?project=" + encodeURIComponent(state.project)).then((r) => r.json());
     if (d.error) throw new Error(d.error);
-    state.data = d; state.lastOk = Date.now();
+    state.raw = d; state.hosts = d.hosts || state.hosts;
+    renderHosts();
+    state.data = viewOf(d); state.lastOk = Date.now();
     $("error").hidden = true;
     render();
   } catch (e) {
@@ -175,15 +240,27 @@ function ticketInfo(d, key) {
   return null;
 }
 
+const isSession = (m) => m.session === undefined;
+
+function workdirTitle(key, members) {
+  const s = members.find((m) => isSession(m) && m.workdir && m.workdir.includes(key));
+  if (!s) return null;
+  const rest = s.workdir.slice(s.workdir.indexOf(key) + key.length).replace(/-[0-9a-f]{6}$/, "").replace(/[-_]+/g, " ").trim();
+  return rest ? `${key} · ${rest}` : key;
+}
+
 function groupItem(d, key, members) {
   const t = ticketInfo(d, key);
   const starts = members.map((m) => m.start).filter(Boolean), ends = members.map((m) => m.end).filter(Boolean);
   const status = URGENCY.find((u) => members.some((m) => m.status === u)) || "done";
   const tokens = members.reduce((n, m) => n + (m.ledger ? m.ledger.tokens : m.tokens.total), 0);
-  const title = t ? `${t.key} ${t.id} · ${t.summary.replace(/^\S+:\s*/, "")}` : (GROUP_NAMES[key] || key);
+  const title = t ? `${t.key} ${t.id} · ${t.summary.replace(/^\S+:\s*/, "")}` : (GROUP_NAMES[key] || workdirTitle(key, members) || key);
+  const hosts = [...new Set(members.map((m) => m.host).filter(Boolean))];
+  const nSessions = members.filter(isSession).length;
   return { id: key, title, start: starts.length ? Math.min(...starts) : null, end: ends.length ? Math.max(...ends) : null,
-    tokens: { total: tokens, input: 0, cache_read: 0, output: 0 }, status, since: null, members, ticket: t,
-    reason: `${members.length} agent(s). Shows the most urgent status among them.` };
+    tokens: { total: tokens, input: 0, cache_read: 0, output: 0 }, status, since: null, members, ticket: t, hosts,
+    host: hosts.length === 1 ? hosts[0] : null,
+    reason: `${nSessions ? `${nSessions} session(s), ` : ""}${members.length - nSessions} agent(s). Shows the most urgent status among them.` };
 }
 
 function isResolved(d, kind, id) { return !!(d.resolved || {})[kind + ":" + id]; }
@@ -236,30 +313,38 @@ function buildSection(d, agents, sessions, base, prefix, resolvedSection) {
     return rows;
   }
 
-  const groupOf = (a) => (a.group && a.group.key) || "NONE";
+  const groupOf = (a) => isSession(a) ? a.ticket_key : (a.group && a.group.key) || "NONE";
   const groups = new Map();
-  for (const a of [...agents].sort((x, y) => (x.start || 0) - (y.start || 0))) {
+  const ticketSessions = sessionsShown.filter((s) => s.ticket_key);
+  for (const a of [...agents, ...ticketSessions].sort((x, y) => (x.start || 0) - (y.start || 0))) {
     if (!groups.has(groupOf(a))) groups.set(groupOf(a), []);
     groups.get(groupOf(a)).push(a);
   }
   const byId = Object.fromEntries(agents.map((a) => [a.id, a]));
   for (const [key, members] of groups) {
-    const shown = members.filter(keep);
-    if (!shown.length) continue;
+    const groupSessions = members.filter(isSession);
+    const shown = members.filter((m) => !isSession(m) && keep(m));
+    if (!shown.length && !groupSessions.length) continue;
     const g = groupItem(d, key, members);
     if (!header("group", g)) continue;
     const inGroup = new Set(shown.map((a) => a.id));
+    const sessionsHere = new Set(groupSessions.map((s) => s.id));
     const walk = (a, depth) => {
       push({ kind: "agent", depth, item: a });
       for (const c of kids[a.id] || []) if (inGroup.has(c.id)) walk(c, depth + 1);
     };
-    for (const a of shown) if (!inGroup.has(a.parent) || groupOf(byId[a.parent] || {}) !== key) walk(a, 1);
+    for (const s of groupSessions) {
+      push({ kind: "session", depth: 1, item: s });
+      for (const c of kids[s.id] || []) if (inGroup.has(c.id)) walk(c, 2);
+    }
+    for (const a of shown) if (!sessionsHere.has(a.parent) && (!inGroup.has(a.parent) || groupOf(byId[a.parent] || {}) !== key)) walk(a, 1);
   }
-  if (sessionsShown.length) {
-    const g = groupItem(d, "SESSIONS", sessionsShown);
-    g.title = `Sessions (${sessionsShown.length})`;
+  const plainSessions = sessionsShown.filter((s) => !s.ticket_key);
+  if (plainSessions.length) {
+    const g = groupItem(d, "SESSIONS", plainSessions);
+    g.title = `Sessions (${plainSessions.length})`;
     g.reason = "The main threads. Their subagents are grouped by ticket above.";
-    if (header("group", g)) for (const s of sessionsShown) push({ kind: "session", depth: 1, item: s });
+    if (header("group", g)) for (const s of plainSessions) push({ kind: "session", depth: 1, item: s });
   }
   return rows;
 }
@@ -314,6 +399,10 @@ function render() {
     ["Subagent tokens", fmtTok(tok), `${fmtTok(out)} output`],
     ["Session tokens", fmtTok(sesTok), "main threads only"],
     ["By model", Object.entries(byModel).map(([k, v]) => `${v} ${k}`).join(" · ") || "–"],
+    ...(state.hosts.length > 1 ? [[
+      "Hosts", `${state.hosts.filter((h) => h.state !== "offline").length} of ${state.hosts.length} reachable`,
+      state.hosts.filter((h) => h.state === "offline").map((h) => h.name + " offline").join(", ") || "every host answers",
+    ]] : []),
     ...((d.epics || []).length ? [
       ["Ledger tokens", fmtTok(d.epics.flatMap((e) => e.ledger).reduce((n, r) => n + r.tokens, 0)), `${d.epics.flatMap((e) => e.ledger).length} rows · ${d.epics.map((e) => e.epic).join(", ")}`],
       ["Not in ledger", d.agents.filter((a) => a.unlogged).length, "finished subagents with no ledger row"],
@@ -364,8 +453,12 @@ function render() {
       svg += `<text class="resolve${undo ? " undo" : ""}" data-resolve-row="${i}" x="${LABEL_W - (r.header ? 36 : 20)}" y="${y + 17}">${undo ? "↺" : "✓"}<title>${undo ? "Put back (unresolve)" : r.header ? "Resolve this whole group" : "Resolve"}</title></text>`;
     }
     svg += `<circle cx="${10 + r.depth * 16}" cy="${y + ROW_H / 2}" r="4" fill="${statusColour(it.status)}"><title>${esc(statusLabel(it.status) + ": " + (it.reason || ""))}</title></circle>`;
-    const maxChars = Math.floor((LABEL_W - (r.header ? 56 : 40) - r.depth * 16) / 6.6);
-    svg += `<text x="${20 + r.depth * 16}" y="${y + 17}" ${r.header ? 'font-weight="600"' : ""}>${esc(label.length > maxChars ? label.slice(0, maxChars - 1) + "…" : label)}<title>${esc(label)}</title></text>`;
+    const rowHost = r.kind === "group" ? (it.host || (it.hosts && it.hosts.length > 1 ? `${it.hosts.length} hosts` : null)) : it.host;
+    const tag = multiHost() && rowHost ? shortHost(rowHost) : "";
+    const tagFill = it.host || r.kind !== "group" ? hostColour(rowHost) : "var(--muted)";
+    const maxChars = Math.floor((LABEL_W - (r.header ? 56 : 40) - r.depth * 16) / 6.6) - (tag ? tag.length + 1 : 0);
+    const tip = (tag ? (r.kind === "group" && it.hosts ? it.hosts.join(", ") : rowHost) + " · " : "") + label;
+    svg += `<text x="${20 + r.depth * 16}" y="${y + 17}" ${r.header ? 'font-weight="600"' : ""}>${tag ? `<tspan fill="${tagFill}" font-weight="600">${esc(tag)}</tspan> ` : ""}${esc(label.length > maxChars ? label.slice(0, Math.max(1, maxChars - 1)) + "…" : label)}<title>${esc(tip)}</title></text>`;
     if (it.start && end >= t0) {
       const bx = x(it.start), bw = Math.max(3, x(end) - bx);
       const fill = r.kind === "agent" ? colour(it.model) : r.kind === "group" ? (it.ticket ? stageColour(stageOf(it.ticket)) : "#a5a8b8") : "#c7c7d1";
@@ -464,7 +557,8 @@ function find(key) {
   const d = state.data; if (!d || !key) return null;
   const [kind, id] = key.split(":");
   if (kind === "group") {
-    const members = id === "SESSIONS" ? d.sessions : d.agents.filter((a) => ((a.group && a.group.key) || "NONE") === id);
+    const members = id === "SESSIONS" ? d.sessions.filter((s) => !s.ticket_key)
+      : d.agents.filter((a) => ((a.group && a.group.key) || "NONE") === id).concat(d.sessions.filter((s) => s.ticket_key === id));
     return members.length ? { kind, item: groupItem(d, id, members) } : null;
   }
   const item = (kind === "session" ? d.sessions : d.agents).find((x) => x.id === id);
@@ -494,6 +588,7 @@ function renderDetail() {
       ...(t ? [["Ticket status", `<span class="pill" style="background:${stageColour(stageOf(t))};color:#fff">${esc(stageLabel(stageOf(t)))}</span>`], ["Branch", t.branch ? `<code>${esc(t.branch)}</code>` : "–"],
         ["Pull request", t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener">${esc(t.pr_url)}</a>` : "–"],
         ["Review rounds", esc(t.review_rounds ?? "–")]] : []),
+      ...(it.hosts && it.hosts.length ? [["Hosts", it.hosts.map(hostLine).join("<br>")]] : []),
       ["Agents", it.members.length], ["Statuses", Object.entries(counts).map(([k, v]) => `<span class="sw" style="background:${statusColour(k)}"></span>${v} ${esc(statusLabel(k))}`).join("<br>")],
       ["Tokens", `${fmtTok(it.tokens.total)} <span style="color:var(--muted)">(ledger where logged, otherwise transcript)</span>`],
       ["Started", fmtDate(it.start)], ["Last activity", fmtDate(it.end)],
@@ -508,9 +603,10 @@ function renderDetail() {
   const lt = it.last_tool ? `${esc(it.last_tool.name)} at ${fmtTime(it.last_tool.at)}${it.last_tool.summary ? `<br><span style="color:var(--muted)">${esc(it.last_tool.summary)}</span>` : ""}` : "–";
   const children = d.agents.filter((a) => a.parent === it.id).length;
   const rowsHtml = f.kind === "session" ? [
-    ["Session", `<code>${esc(it.id)}</code>`], ["Title", esc(it.title)], ["Status", pill], ["Model", esc(it.model || "–")],
+    ["Session", `<code>${esc(it.id)}</code>`], ["Title", esc(it.title)], ["Host", hostLine(it.host)],
+    ["Folder", it.workdir ? `<code>${esc(it.workdir)}</code>` : "–"], ["Status", pill], ["Model", esc(it.model || "–")],
   ] : [
-    ["Task", esc(it.description)], ["Status", pill], ["Model", `<span class="sw" style="background:${colour(it.model)}"></span>${esc(it.model || it.model_alias || "–")}`],
+    ["Task", esc(it.description)], ["Host", hostLine(it.host)], ["Status", pill], ["Model", `<span class="sw" style="background:${colour(it.model)}"></span>${esc(it.model || it.model_alias || "–")}`],
     ["Effort", esc(it.effort || "default")], ["Type", esc(it.type)], ["Depth", it.depth], ["Agent id", `<code>${esc(it.id)}</code>`],
     ["Requests", it.requests],
   ];
@@ -547,6 +643,10 @@ $("chart").addEventListener("click", (e) => {
   }
   const g = e.target.closest("[data-key]");
   if (g) { state.selected = g.dataset.key; render(); }
+});
+$("host").addEventListener("change", (e) => {
+  state.host = e.target.value; localStorage.setItem("sv.host", state.host);
+  if (state.raw) { state.data = viewOf(state.raw); render(); }
 });
 $("project").addEventListener("change", (e) => {
   state.project = e.target.value; state.selected = null;
