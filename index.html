@@ -368,7 +368,7 @@ function render() {
     svg += `<text x="${20 + r.depth * 16}" y="${y + 17}" ${r.header ? 'font-weight="600"' : ""}>${esc(label.length > maxChars ? label.slice(0, maxChars - 1) + "…" : label)}<title>${esc(label)}</title></text>`;
     if (it.start && end >= t0) {
       const bx = x(it.start), bw = Math.max(3, x(end) - bx);
-      const fill = r.kind === "agent" ? colour(it.model) : r.kind === "group" ? "#a5a8b8" : "#c7c7d1";
+      const fill = r.kind === "agent" ? colour(it.model) : r.kind === "group" ? (it.ticket ? stageColour(stageOf(it.ticket)) : "#a5a8b8") : "#c7c7d1";
       svg += `<rect class="${isActive(it.status) ? "running" : ""}" x="${bx}" y="${y + 6}" width="${bw}" height="${ROW_H - 12}" rx="3" fill="${fill}"/>`;
       if (!["done", "turn_ended", "closed"].includes(it.status)) svg += `<rect x="${bx + bw - 3}" y="${y + 4}" width="3" height="${ROW_H - 8}" fill="${statusColour(it.status)}"/>`;
       const tk = r.kind !== "agent" || state.groupBy === "ticket" ? "" : it.ticket ? `${it.ticket.ticket} ${it.ticket.role} · ` : it.ledger ? `${it.ledger.ticket} ${it.ledger.role} · ` : "";
@@ -377,6 +377,7 @@ function render() {
       if (lx + 90 < LABEL_W + chartW + 20) {
         svg += `<text class="muted" x="${lx}" y="${y + 17}">${esc(lab)}`;
         if (it.status !== "done") svg += `<tspan fill="${it.status === "turn_ended" || it.status === "closed" ? "var(--muted)" : statusColour(it.status)}" font-weight="600"> · ${esc(statusLabel(it.status))}${it.since ? " " + fmtDur(now - it.since) : ""}</tspan>`;
+        if (r.kind === "group" && it.ticket) svg += `<tspan fill="${stageColour(stageOf(it.ticket))}" font-weight="600"> · ${esc(stageLabel(stageOf(it.ticket)))}</tspan>`;
         if (it.unlogged) svg += `<tspan fill="var(--idle)" font-weight="600"> · ⚠ not in ledger</tspan>`;
         svg += `</text>`;
       }
@@ -391,7 +392,20 @@ function render() {
   renderEpics();
 }
 
-const STATUS_COLOURS = { done: "var(--run)", in_review: "var(--opus)", in_progress: "var(--sonnet)", blocked: "#dc2626", human_waiting: "var(--fable)", planned: "#d4d4dc", abandoned: "#6b7280" };
+const TICKET_STAGES = {
+  merged: { label: "merged", colour: "#8250df", help: "Pull request merged into main." },
+  done: { label: "done (no PR)", colour: "#c4b5fd", help: "Finished without a pull request to merge." },
+  waiting_merge: { label: "waiting on merge", colour: "var(--run)", help: "Approved, not merged yet." },
+  in_review: { label: "in review", colour: "var(--idle)", help: "Pull request open and in the review loop." },
+  in_progress: { label: "in progress", colour: "var(--sonnet)", help: "A coder is building it." },
+  blocked: { label: "blocked", colour: "#dc2626", help: "Blocked." },
+  human_waiting: { label: "human waiting", colour: "var(--fable)", help: "Waiting on a human-only action." },
+  planned: { label: "planned", colour: "#d4d4dc", help: "Not started." },
+  abandoned: { label: "abandoned", colour: "#6b7280", help: "Dropped." },
+};
+const stageOf = (t) => t.stage || t.status || "planned";
+const stageColour = (k) => (TICKET_STAGES[k] || { colour: "#999" }).colour;
+const stageLabel = (k) => (TICKET_STAGES[k] || { label: k.replace("_", " ") }).label;
 
 function hbars(map, colourOf) {
   const max = Math.max(...Object.values(map), 1);
@@ -405,12 +419,12 @@ function renderEpics() {
   el.hidden = false;
   el.innerHTML = d.epics.map((e) => {
     const counts = {};
-    for (const t of e.tickets) counts[t.status || "planned"] = (counts[t.status || "planned"] || 0) + 1;
+    for (const t of e.tickets) counts[stageOf(t)] = (counts[stageOf(t)] || 0) + 1;
     const n = e.tickets.length || 1;
-    const order = ["done", "in_review", "in_progress", "blocked", "human_waiting", "planned", "abandoned"];
+    const order = Object.keys(TICKET_STAGES);
     const keys = order.filter((k) => counts[k]).concat(Object.keys(counts).filter((k) => !order.includes(k)));
-    const stack = keys.map((k) => `<span style="width:${(counts[k] / n) * 100}%;background:${STATUS_COLOURS[k] || "#999"}" title="${esc(k)}: ${counts[k]}"></span>`).join("");
-    const legend = keys.map((k) => `<span><span class="sw" style="background:${STATUS_COLOURS[k] || "#999"}"></span>${esc(k.replace("_", " "))} ${counts[k]}</span>`).join("");
+    const stack = keys.map((k) => `<span style="width:${(counts[k] / n) * 100}%;background:${stageColour(k)}" title="${esc(stageLabel(k))}: ${counts[k]}"></span>`).join("");
+    const legend = keys.map((k) => `<span><span class="sw" style="background:${stageColour(k)}"></span>${esc(stageLabel(k))} ${counts[k]}</span>`).join("");
     const byRole = {}, byModel = {}, byTicket = {};
     for (const r of e.ledger) {
       byRole[r.role] = (byRole[r.role] || 0) + r.tokens;
@@ -477,7 +491,7 @@ function renderDetail() {
     for (const m of it.members) counts[m.status] = (counts[m.status] || 0) + 1;
     const rowsG = [
       ["Group", esc(it.title)],
-      ...(t ? [["Ticket status", esc(t.status || "–")], ["Branch", t.branch ? `<code>${esc(t.branch)}</code>` : "–"],
+      ...(t ? [["Ticket status", `<span class="pill" style="background:${stageColour(stageOf(t))};color:#fff">${esc(stageLabel(stageOf(t)))}</span>`], ["Branch", t.branch ? `<code>${esc(t.branch)}</code>` : "–"],
         ["Pull request", t.pr_url ? `<a href="${esc(t.pr_url)}" target="_blank" rel="noopener">${esc(t.pr_url)}</a>` : "–"],
         ["Review rounds", esc(t.review_rounds ?? "–")]] : []),
       ["Agents", it.members.length], ["Statuses", Object.entries(counts).map(([k, v]) => `<span class="sw" style="background:${statusColour(k)}"></span>${v} ${esc(statusLabel(k))}`).join("<br>")],

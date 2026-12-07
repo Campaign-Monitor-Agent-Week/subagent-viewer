@@ -334,7 +334,8 @@ def project_data(project_id):
 def effective_resolved(saved, agents, epics):
     """Saved choices plus agents of merged tickets.
 
-    A ticket counts as merged when state.json marks it done. Only agents that started before the
+    A ticket counts as merged when it has landed, or is done with no pull request. An approved
+    ticket still waiting on its merge stays open. Only agents that started before the
     merge are resolved, so later work on the same ticket still shows. An agent the user put back
     is stored as unresolved and wins over the merge.
     """
@@ -342,7 +343,7 @@ def effective_resolved(saved, agents, epics):
     merged = {}
     for e in epics:
         for t in e["tickets"]:
-            if t.get("status") == "done" and t.get("key"):
+            if t.get("stage") in ("merged", "done") and t.get("key"):
                 merged[t["key"]] = t.get("merged_at")
     for a in agents:
         key = (a.get("group") or {}).get("key")
@@ -444,6 +445,19 @@ def assign_groups(agents, tickets):
         a["group"] = {"key": key, "role": role} if key else None
 
 
+def ticket_stage(t):
+    """The ticket's place in the merge flow, finer than state.json's status.
+
+    epic-delivery records approved_head when the operator approves a pull request and merged_at
+    when it lands, so an approved ticket can sit between the two while the merge gate re-runs.
+    """
+    if t.get("merged_at") or t.get("merged_as"):
+        return "merged"
+    if t.get("approved_head") and t.get("status") in ("done", "in_review"):
+        return "waiting_merge"
+    return t.get("status") or "planned"
+
+
 def attach_epic(epic, agents):
     """Join ledger rows to subagents.
 
@@ -456,7 +470,7 @@ def attach_epic(epic, agents):
     tickets = []
     for t in st.get("tickets") or []:
         tickets.append({"id": t.get("id"), "key": t.get("key"), "summary": t.get("summary"),
-                        "status": t.get("status"), "kind": t.get("kind"), "branch": t.get("branch"),
+                        "status": t.get("status"), "stage": ticket_stage(t), "kind": t.get("kind"), "branch": t.get("branch"),
                         "pr_url": t.get("pr_url"), "review_rounds": t.get("review_rounds"),
                         "merged_at": parse_ts(t.get("merged_at") or "")})
         for ag in t.get("agents") or []:

@@ -26,7 +26,8 @@ Options: `--port 4317` and `--project aw-cadence` (part of the folder name under
 
 - **Timeline**: grouped by ticket (default) or by session, with subagents nested under the agent that started them. Bars are coloured by model. Click the arrow on a group to collapse it; "Hide finished" hides done agents and "Hide closed" hides archived sessions.
 - **Resolve**: click ✓ on a row to mark it resolved, or use the Resolve button in the details panel. Resolving a ticket group or a session resolves every agent in it. Resolved items move to a collapsed "Resolved" section at the bottom, where ↺ puts them back, and they stop counting towards "Needs attention". A new agent that starts later in a resolved group shows up as unresolved. The choices are saved in `data/resolved.json`, which git ignores.
-- **Merged tickets resolve themselves**: when the epic's `state.json` marks a ticket done, every agent for that ticket that started before its `merged_at` moves to Resolved. Agents that start after the merge stay open. Putting one back with ↺ is saved and wins over the merge.
+- **Merged tickets resolve themselves**: when a ticket has merged (`merged_at` in the epic's `state.json`), or is done with no pull request, every agent for that ticket that started before its `merged_at` moves to Resolved. Agents that start after the merge stay open. Putting one back with ↺ is saved and wins over the merge. An approved ticket that has not merged yet stays open.
+- **Ticket stages**: merged (purple), done with no pull request (pale purple), waiting on merge (green: approved, `approved_head` set, no `merged_at` yet), in review (amber), in progress (blue), blocked, human waiting, planned and abandoned. Ticket group bars on the timeline take the stage colour, and the label after the bar names the stage.
 - **Ticket grouping**: each subagent's ticket comes from `state.json`, then its ledger row, then a ticket named in its task, then its parent's ticket. Planning agents and anything else get their own groups. Jira sync agents are left out of the page.
 - **Status** of each session and subagent, read from the last line of its transcript:
 
@@ -44,7 +45,7 @@ Options: `--port 4317` and `--project aw-cadence` (part of the folder name under
 
 - **Details** for the selected row: model, effort, tokens, duration, last tool call and the start of its brief.
 - **Decision log** events from `evidence/decision-log.jsonl` in the project, when it exists.
-- **epic-delivery ledger**: for an epic whose `state.json` names this project, its ticket statuses and its cost ledger, with each ledger row joined to its subagent. Finished orchestrator subagents with no ledger row are flagged.
+- **epic-delivery ledger**: for an epic whose `state.json` names this project, its ticket stages and its cost ledger, with each ledger row joined to its subagent. Finished orchestrator subagents with no ledger row are flagged.
 
 ## Where the data comes from
 
