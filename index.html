@@ -186,6 +186,25 @@ function groupItem(d, key, members) {
     reason: `${members.length} agent(s). Shows the most urgent status among them.` };
 }
 
+const STEP_ROLES = { coder: "coder", approver: "approver", reviewer: "approver", fixer: "fixer", "click test": "click test" };
+const LIVE_DONE = ["done", "turn_ended", "closed"];
+
+function ticketStep(g) {
+  const t = g.ticket;
+  if (!t) return null;
+  const stage = stageOf(t);
+  if (stage === "waiting_merge") return { label: "merging", colour: stageColour(stage), help: "Approved. Waiting for the orchestrator to merge it." };
+  if (stage === "merged") return { label: "merged", colour: stageColour(stage), help: "Merged into main." };
+  const live = g.members.filter((m) => !LIVE_DONE.includes(m.status) && m.group && STEP_ROLES[m.group.role]);
+  if (!live.length) return null;
+  const now = live.reduce((a, b) => ((b.start || 0) > (a.start || 0) ? b : a));
+  const role = STEP_ROLES[now.group.role];
+  const fixers = g.members.filter((m) => m.group && STEP_ROLES[m.group.role] === "fixer");
+  const round = role === "fixer" ? fixers.filter((m) => (m.start || 0) <= (now.start || 0)).length : fixers.length + 1;
+  const label = role === "approver" || role === "fixer" ? `${role} r${round}` : role;
+  return { label, colour: "var(--ink)", help: `${now.description}: ${statusLabel(now.status)}.` };
+}
+
 function isResolved(d, kind, id) { return !!(d.resolved || {})[kind + ":" + id]; }
 
 function buildRows(d) {
@@ -364,7 +383,15 @@ function render() {
       svg += `<text class="resolve${undo ? " undo" : ""}" data-resolve-row="${i}" x="${LABEL_W - (r.header ? 36 : 20)}" y="${y + 17}">${undo ? "↺" : "✓"}<title>${undo ? "Put back (unresolve)" : r.header ? "Resolve this whole group" : "Resolve"}</title></text>`;
     }
     svg += `<circle cx="${10 + r.depth * 16}" cy="${y + ROW_H / 2}" r="4" fill="${statusColour(it.status)}"><title>${esc(statusLabel(it.status) + ": " + (it.reason || ""))}</title></circle>`;
-    const maxChars = Math.floor((LABEL_W - (r.header ? 56 : 40) - r.depth * 16) / 6.6);
+    const step = r.kind === "group" ? ticketStep(it) : null;
+    const chipW = step ? step.label.length * 7.4 + 14 : 0;
+    if (step) {
+      const cx = LABEL_W - 44 - chipW;
+      svg += `<g class="step"><rect x="${cx}" y="${y + 6}" width="${chipW}" height="${ROW_H - 12}" rx="7" fill="#fff" stroke="${step.colour}"/>` +
+        `<text x="${cx + chipW / 2}" y="${y + 17}" text-anchor="middle" font-size="10" font-weight="700" letter-spacing=".4" fill="${step.colour}">${esc(step.label.toUpperCase())}</text>` +
+        `<title>${esc(step.help)}</title></g>`;
+    }
+    const maxChars = Math.floor((LABEL_W - (r.header ? 56 : 40) - r.depth * 16 - (step ? chipW + 6 : 0)) / 6.6);
     svg += `<text x="${20 + r.depth * 16}" y="${y + 17}" ${r.header ? 'font-weight="600"' : ""}>${esc(label.length > maxChars ? label.slice(0, maxChars - 1) + "…" : label)}<title>${esc(label)}</title></text>`;
     if (it.start && end >= t0) {
       const bx = x(it.start), bw = Math.max(3, x(end) - bx);
