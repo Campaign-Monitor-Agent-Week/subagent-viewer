@@ -26,7 +26,8 @@ Options: `--port 4317` and `--project aw-cadence` (part of the folder name under
 
 - **Timeline**: grouped by ticket (default) or by session, with subagents nested under the agent that started them. Bars are coloured by model. Click the arrow on a group to collapse it; "Hide finished" hides done agents and "Hide closed" hides archived sessions.
 - **Resolve**: click ✓ on a row to mark it resolved, or use the Resolve button in the details panel. Resolving a ticket group or a session resolves every agent in it. Resolved items move to a collapsed "Resolved" section at the bottom, where ↺ puts them back, and they stop counting towards "Needs attention". A new agent that starts later in a resolved group shows up as unresolved. The choices are saved in `data/resolved.json`, which git ignores.
-- **Ticket grouping**: each subagent's ticket comes from `state.json`, then its ledger row, then a ticket named in its task, then its parent's ticket. Planning agents, Jira sync agents and anything else get their own groups.
+- **Merged tickets resolve themselves**: when the epic's `state.json` marks a ticket done, every agent for that ticket that started before its `merged_at` moves to Resolved. Agents that start after the merge stay open. Putting one back with ↺ is saved and wins over the merge.
+- **Ticket grouping**: each subagent's ticket comes from `state.json`, then its ledger row, then a ticket named in its task, then its parent's ticket. Planning agents and anything else get their own groups. Jira sync agents are left out of the page.
 - **Status** of each session and subagent, read from the last line of its transcript:
 
   | Status | Meaning |

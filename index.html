@@ -123,7 +123,7 @@ let state = { project: null, range: "all", paused: false, selected: null, data: 
 const saveCollapsed = () => localStorage.setItem("sv.collapsed", JSON.stringify([...state.collapsed]));
 const URGENCY = ["waiting_you", "waiting", "stopped", "running", "in_tool", "waiting_subagent", "turn_ended", "done", "closed"];
 const RESOLVED_EXPAND = "expand:RESOLVED";
-const GROUP_NAMES = { PLAN: "Planning", SYNC: "Jira sync", NONE: "Other subagents", SESSIONS: "Sessions" };
+const GROUP_NAMES = { PLAN: "Planning", NONE: "Other subagents", SESSIONS: "Sessions" };
 const $ = (id) => document.getElementById(id);
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -199,7 +199,7 @@ function buildRows(d) {
     const open = state.collapsed.has(RESOLVED_EXPAND);
     rows.push({ kind: "resolved", depth: 0, header: true, ckey: RESOLVED_EXPAND, expandKey: true,
       item: { id: "RESOLVED", title: `Resolved (${n})`, status: "done", tokens: { total: 0 }, start: null, end: null,
-        reason: "Items you marked as resolved. Expand to see them or put them back." } });
+        reason: "Items you marked as resolved, and agents of merged tickets. Expand to see them or put them back." } });
     if (open) rows.push(...buildSection(d, agentsDone, sessionsDone, 1, "r:", true));
   }
   return rows;
@@ -310,7 +310,7 @@ function render() {
     ["Subagents", d.agents.length],
     ["Active now", running, "running, in tool or waiting on a subagent"],
     ["Needs attention", attention.length, attention.length ? attention.map((x) => statusLabel(x.status)).join(", ") : "nothing unresolved is waiting or stopped"],
-    ["Resolved", resolvedCount, "sessions and subagents you marked resolved"],
+    ["Resolved", resolvedCount, "marked by you, or from merged tickets"],
     ["Subagent tokens", fmtTok(tok), `${fmtTok(out)} output`],
     ["Session tokens", fmtTok(sesTok), "main threads only"],
     ["By model", Object.entries(byModel).map(([k, v]) => `${v} ${k}`).join(" · ") || "–"],

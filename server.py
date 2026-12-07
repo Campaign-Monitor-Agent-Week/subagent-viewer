@@ -325,9 +325,34 @@ def project_data(project_id):
                 decisions.append({"at": parse_ts(r.get("at", "")), "kind": r.get("kind"), "by": r.get("by"),
                                   "role": r.get("role"), "what": r.get("what"), "ref": r.get("ref")})
     epics = [attach_epic(e, agents) for e in epics_for(cwd)]
+    agents = [a for a in agents if (a.get("group") or {}).get("key") != "SYNC"]
+    resolved = effective_resolved(load_resolved().get(project_id, {}), agents, epics)
     return {"project": project_id, "cwd": cwd, "now": now, "sessions": sessions,
-            "agents": agents, "decisions": decisions, "epics": epics,
-            "resolved": load_resolved().get(project_id, {})}
+            "agents": agents, "decisions": decisions, "epics": epics, "resolved": resolved}
+
+
+def effective_resolved(saved, agents, epics):
+    """Saved choices plus agents of merged tickets.
+
+    A ticket counts as merged when state.json marks it done. Only agents that started before the
+    merge are resolved, so later work on the same ticket still shows. An agent the user put back
+    is stored as unresolved and wins over the merge.
+    """
+    out = {k: v for k, v in saved.items() if not v.get("unresolved")}
+    merged = {}
+    for e in epics:
+        for t in e["tickets"]:
+            if t.get("status") == "done" and t.get("key"):
+                merged[t["key"]] = t.get("merged_at")
+    for a in agents:
+        key = (a.get("group") or {}).get("key")
+        if key not in merged or f"agent:{a['id']}" in saved:
+            continue
+        at = merged[key]
+        if at and a["start"] and a["start"] > at:
+            continue
+        out[f"agent:{a['id']}"] = {"at": at or a["end"], "auto": "merged"}
+    return out
 
 
 def load_resolved():
@@ -339,10 +364,7 @@ def set_resolved(project_id, key, resolved):
     with _resolved_lock:
         data = load_resolved()
         items = data.setdefault(project_id, {})
-        if resolved:
-            items[key] = {"at": time.time()}
-        else:
-            items.pop(key, None)
+        items[key] = {"at": time.time()} if resolved else {"at": time.time(), "unresolved": True}
         RESOLVED_FILE.parent.mkdir(exist_ok=True)
         tmp = RESOLVED_FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2))
@@ -435,7 +457,8 @@ def attach_epic(epic, agents):
     for t in st.get("tickets") or []:
         tickets.append({"id": t.get("id"), "key": t.get("key"), "summary": t.get("summary"),
                         "status": t.get("status"), "kind": t.get("kind"), "branch": t.get("branch"),
-                        "pr_url": t.get("pr_url"), "review_rounds": t.get("review_rounds")})
+                        "pr_url": t.get("pr_url"), "review_rounds": t.get("review_rounds"),
+                        "merged_at": parse_ts(t.get("merged_at") or "")})
         for ag in t.get("agents") or []:
             if ag.get("id"):
                 by_agent[ag["id"]] = {"ticket": t.get("key"), "ticket_id": t.get("id"), "role": ag.get("role")}
