@@ -243,6 +243,8 @@ def scan_transcript(path):
                                                          if isinstance(b, dict) and b.get("type") == "text"]
                 results = [b.get("tool_use_id") for b in (c if isinstance(c, list) else [])
                            if isinstance(b, dict) and b.get("type") == "tool_result"]
+                if rec.get("isCompactSummary") or (texts and not results and all(is_local_command(x) for x in texts)):
+                    continue
                 if prompt is None and texts:
                     prompt = texts[0]
                 for rid in results:
@@ -296,6 +298,13 @@ def scan_transcript(path):
     }
     _cache[str(path)] = (key, out)
     return out
+
+
+LOCAL_COMMAND_TAGS = ("<local-command-", "<command-name>", "<command-message>", "<command-args>")
+
+
+def is_local_command(text):
+    return isinstance(text, str) and text.lstrip().startswith(LOCAL_COMMAND_TAGS)
 
 
 def tool_limit(name, inp):
