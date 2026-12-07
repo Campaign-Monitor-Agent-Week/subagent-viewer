@@ -2,14 +2,14 @@
 
 A live page that shows every Claude Code session on this Mac and the subagents each one started: what they work on, which model they use, what they cost, and whether they are working, waiting for you or stopped. It was built during Agent Week 2026 to watch the `/epic-delivery` orchestrator build Cadence (epic AW-17).
 
-Repository: https://git.campmon.com/AgentWeek2026/subagent-viewer (internal).
+Repository: https://github.com/Campaign-Monitor-Agent-Week/subagent-viewer (visible to members of the Campaign-Monitor-Agent-Week organisation). A mirror stays at https://git.campmon.com/AgentWeek2026/subagent-viewer.
 
 ## Run it
 
 1. Get the code, if you do not have it yet:
 
    ```bash
-   git clone https://git.campmon.com/AgentWeek2026/subagent-viewer.git ~/.claude/tools/subagent-viewer
+   git clone https://github.com/Campaign-Monitor-Agent-Week/subagent-viewer.git ~/.claude/tools/subagent-viewer
    ```
 
 2. Start the server:
