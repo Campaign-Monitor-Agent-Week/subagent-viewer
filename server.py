@@ -401,12 +401,14 @@ def family(model):
 def assign_groups(agents, tickets):
     """Give every subagent the ticket it works for, so the page can group by ticket.
 
-    Sources, strongest first: state.json's agent list, the matched ledger row, the ticket named
-    in its task description, then its parent's ticket (a click tester started by a coder works
-    for the coder's ticket). A description that names several tickets stays ungrouped.
+    Sources, strongest first: state.json's agent list, the matched ledger row, the ticket or pull
+    request named in its task description, the ticket its brief opens with, then its parent's
+    ticket (a click tester started by a coder works for the coder's ticket). Descriptions name
+    pull requests ("Fixer for PR 33 round 1"), whose numbers do not follow ticket keys, so they map
+    through state.json's pr field. CI agents for pull requests with no ticket share a CI group.
     """
-    import re
     by_key = {t["key"]: t for t in tickets if t.get("key")}
+    by_pr = {t["pr"]: t["key"] for t in tickets if t.get("pr") and t.get("key")}
     by_id = {t["id"]: t for t in tickets if t.get("id")}
     ids = sorted(by_id, key=len, reverse=True)
     id_re = re.compile(r"\b(" + "|".join(re.escape(i) for i in ids) + r")\b") if ids else None
@@ -417,6 +419,18 @@ def assign_groups(agents, tickets):
             found |= {by_id[i]["key"] for i in id_re.findall(text or "")}
         return found.pop() if len(found) == 1 else None
 
+    def from_pr(text):
+        found = {by_pr[int(n)] for n in APPROVAL_PR.findall(text or "") if int(n) in by_pr}
+        return found.pop() if len(found) == 1 else None
+
+    def from_brief(text):
+        head = (text or "")[:400]
+        key = from_text(head) or from_pr(head)
+        if key:
+            return key
+        first = re.search(r"\bAW-\d+\b", head)
+        return first.group(0) if first and first.group(0) in by_key else None
+
     agent_by_id = {a["id"]: a for a in agents}
 
     def resolve(a, seen=()):
@@ -424,7 +438,7 @@ def assign_groups(agents, tickets):
             return a["ticket"]["ticket"], a["ticket"]["role"]
         if a["ledger"]:
             return a["ledger"]["ticket"], a["ledger"]["role"]
-        key = from_text(a["description"])
+        key = from_text(a["description"]) or from_pr(a["description"]) or from_brief(a.get("prompt"))
         if key:
             return key, None
         parent = agent_by_id.get(a["parent"])
@@ -441,7 +455,17 @@ def assign_groups(agents, tickets):
             key, role = "SYNC", "jira"
         else:
             key, role = resolve(a)
+            if not key and re.match(r"(ci agent|approver for ci|fixer for ci)\b", desc):
+                key = "CI"
+            if key and key not in by_key and key.upper().startswith("CI"):
+                key = "CI"
         role = role or roles.get(desc.split(" ")[0] if desc else "")
+        if not role and desc.startswith("ci agent"):
+            role = "ci"
+        if desc.startswith("merge main into"):
+            role = "update branch"
+        elif desc.startswith("merge"):
+            role = "merger"
         a["group"] = {"key": key, "role": role} if key else None
 
 
@@ -499,7 +523,7 @@ def attach_epic(epic, agents, decisions=()):
     for t in st.get("tickets") or []:
         tickets.append({"id": t.get("id"), "key": t.get("key"), "summary": t.get("summary"),
                         "status": t.get("status"), "stage": ticket_stage(t, approvals), "kind": t.get("kind"), "branch": t.get("branch"),
-                        "pr_url": t.get("pr_url"), "review_rounds": t.get("review_rounds"),
+                        "pr": t.get("pr"), "pr_url": t.get("pr_url"), "review_rounds": t.get("review_rounds"),
                         "merged_at": parse_ts(t.get("merged_at") or "")})
         for ag in t.get("agents") or []:
             if ag.get("id"):

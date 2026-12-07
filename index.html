@@ -123,7 +123,7 @@ let state = { project: null, range: "all", paused: false, selected: null, data: 
 const saveCollapsed = () => localStorage.setItem("sv.collapsed", JSON.stringify([...state.collapsed]));
 const URGENCY = ["waiting_you", "waiting", "stopped", "running", "in_tool", "waiting_subagent", "turn_ended", "done", "closed"];
 const RESOLVED_EXPAND = "expand:RESOLVED";
-const GROUP_NAMES = { PLAN: "Planning", NONE: "Other subagents", SESSIONS: "Sessions" };
+const GROUP_NAMES = { PLAN: "Planning", CI: "CI work with no ticket", NONE: "Other subagents", SESSIONS: "Sessions" };
 const $ = (id) => document.getElementById(id);
 
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -186,7 +186,7 @@ function groupItem(d, key, members) {
     reason: `${members.length} agent(s). Shows the most urgent status among them.` };
 }
 
-const STEP_ROLES = { coder: "coder", approver: "approver", reviewer: "approver", fixer: "fixer", "click test": "click test" };
+const STEP_ROLES = { coder: "coder", approver: "approver", reviewer: "approver", fixer: "fixer", "click test": "click test", merger: "merger", "update branch": "update branch" };
 const LIVE_DONE = ["done", "turn_ended", "closed"];
 
 function ticketStep(g) {
