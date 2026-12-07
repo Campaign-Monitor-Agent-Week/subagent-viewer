@@ -6,7 +6,7 @@
 Reads ~/.claude/projects on every request, so new sessions and subagents
 appear without a restart. Binds to 127.0.0.1 only.
 """
-import argparse, json, os, time
+import argparse, json, os, re, threading, time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +16,9 @@ ROOT = Path.home() / ".claude" / "projects"
 EPICS = Path.home() / ".claude" / "epic-delivery"
 APP_SESSIONS = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
 HERE = Path(__file__).resolve().parent
+RESOLVED_FILE = HERE / "data" / "resolved.json"
+RESOLVE_KEY = re.compile(r"^(agent|session|group):[A-Za-z0-9_.-]{1,80}$")
+_resolved_lock = threading.Lock()
 MODEL_STALL_S = 600
 DEFAULT_TOOL_LIMIT_S = 300
 ASKS_USER = {"AskUserQuestion", "ExitPlanMode"}
@@ -323,7 +326,28 @@ def project_data(project_id):
                                   "role": r.get("role"), "what": r.get("what"), "ref": r.get("ref")})
     epics = [attach_epic(e, agents) for e in epics_for(cwd)]
     return {"project": project_id, "cwd": cwd, "now": now, "sessions": sessions,
-            "agents": agents, "decisions": decisions, "epics": epics}
+            "agents": agents, "decisions": decisions, "epics": epics,
+            "resolved": load_resolved().get(project_id, {})}
+
+
+def load_resolved():
+    data = read_json(RESOLVED_FILE)
+    return data if isinstance(data, dict) else {}
+
+
+def set_resolved(project_id, key, resolved):
+    with _resolved_lock:
+        data = load_resolved()
+        items = data.setdefault(project_id, {})
+        if resolved:
+            items[key] = {"at": time.time()}
+        else:
+            items.pop(key, None)
+        RESOLVED_FILE.parent.mkdir(exist_ok=True)
+        tmp = RESOLVED_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2))
+        tmp.replace(RESOLVED_FILE)
+        return items
 
 
 def epics_for(cwd):
@@ -484,6 +508,32 @@ class Handler(BaseHTTPRequestHandler):
             self.send(404, "not found", "text/plain")
         except Exception as e:
             self.send(500, json.dumps({"error": str(e)}), "application/json")
+
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        # The page and the API share one origin; refusing other origins and non-JSON bodies stops
+        # another site in the browser from changing what is resolved.
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != self.headers.get("Host"):
+            return self.send(403, json.dumps({"error": "cross-origin request refused"}), "application/json")
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            return self.send(415, json.dumps({"error": "send JSON"}), "application/json")
+        try:
+            body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 10000)) or b"{}")
+        except Exception:
+            return self.send(400, json.dumps({"error": "bad JSON"}), "application/json")
+        if u.path != "/api/resolve":
+            return self.send(404, json.dumps({"error": "not found"}), "application/json")
+        pid, keys = body.get("project"), body.get("keys") or [body.get("key")]
+        if not pid or not (ROOT / pid).is_dir() or (ROOT / pid).parent != ROOT:
+            return self.send(400, json.dumps({"error": "unknown project"}), "application/json")
+        if not keys or not all(isinstance(k, str) and RESOLVE_KEY.match(k) for k in keys):
+            return self.send(400, json.dumps({"error": "bad key"}), "application/json")
+        items = None
+        for k in keys:
+            items = set_resolved(pid, k, bool(body.get("resolved", True)))
+        self.send(200, json.dumps({"resolved": items}), "application/json")
 
 
 def main():
