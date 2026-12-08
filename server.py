@@ -222,12 +222,19 @@ def list_projects():
     for d in ROOT.iterdir():
         if not d.is_dir():
             continue
-        sessions = list(d.glob("*.jsonl"))
-        if not sessions:
+        # Windows can fail to stat very long paths (some scratch-workspace folders), and
+        # transcripts can vanish mid-scan; skip those files rather than fail the whole list.
+        mtimes = []
+        for p in d.glob("*.jsonl"):
+            try:
+                mtimes.append(p.stat().st_mtime)
+            except OSError:
+                continue
+        if not mtimes:
             continue
-        out.append({"id": d.name, "label": label_of(d.name), "sessions": len(sessions),
+        out.append({"id": d.name, "label": label_of(d.name), "sessions": len(mtimes),
                     "subagents": sum(1 for _ in d.glob("*/subagents/*.meta.json")),
-                    "updated": max(p.stat().st_mtime for p in sessions)})
+                    "updated": max(mtimes)})
     out.sort(key=lambda x: -x["updated"])
     return out
 
